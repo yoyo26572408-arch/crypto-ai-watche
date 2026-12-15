@@ -106,13 +106,14 @@ def _fmt_price(val: float) -> str:
 
 # -------------------- 狀態檔（冷卻 / 已掃描 / Telegram offset） --------------------
 def load_state() -> dict[str, Any]:
-    state: dict[str, Any] = {"sent": {}, "scanned": {}, "tg_offset": 0}
+    state: dict[str, Any] = {"sent": {}, "scanned": {}, "active": {}, "tg_offset": 0}
     if HISTORY_FILE.exists():
         try:
             data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 if "sent" in data:
                     state.update(data)
+                    state.setdefault("active", {})
                 else:  # 舊版格式：整個檔案就是 sent
                     state["sent"] = data
         except Exception as exc:
@@ -612,7 +613,7 @@ def check_telegram_check_command(state: dict[str, Any]) -> str | None:
         return None
 
 
-def _tg_post(method: str, **kwargs: Any) -> None:
+def _tg_post(method: str, **kwargs: Any) -> dict[str, Any]:
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
     for attempt in range(3):
         resp = requests.post(url, timeout=30, **kwargs)
@@ -622,33 +623,38 @@ def _tg_post(method: str, **kwargs: Any) -> None:
             continue
         if resp.status_code != 200:
             raise RuntimeError(f"Telegram {method} 失敗 {resp.status_code}: {resp.text[:150]}")
-        return
+        return resp.json().get("result") or {}
     raise RuntimeError(f"Telegram {method} 被限流")
 
 
-def send_telegram_text(text: str) -> None:
+def send_telegram_text(text: str, reply_to: int | None = None) -> None:
+    """reply_to：回覆在原本那則訊號訊息底下，方便對照是哪一筆"""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("[模擬文字推播]\n" + text)
         return
-    _tg_post("sendMessage", json={
+    body: dict[str, Any] = {
         "chat_id": TELEGRAM_CHAT_ID, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True,
-    })
+    }
+    if reply_to:
+        body["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    _tg_post("sendMessage", json=body)
 
 
-def send_telegram_photo(image_bytes: bytes, caption: str, extra_text: str = "") -> None:
+def send_telegram_photo(image_bytes: bytes, caption: str, extra_text: str = "") -> int | None:
     """圖片說明超過 Telegram 上限時，自動把後半段改成另一則文字訊息"""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("[模擬推播] 未設定 Telegram，訊息內容如下：\n" + caption + "\n" + extra_text)
-        return
+        return None
     full = caption + ("\n" + extra_text if extra_text else "")
     use_caption = full if len(full) <= CAPTION_LIMIT else caption[:CAPTION_LIMIT]
-    _tg_post(
+    result = _tg_post(
         "sendPhoto",
         data={"chat_id": TELEGRAM_CHAT_ID, "caption": use_caption, "parse_mode": "HTML"},
         files={"photo": ("chart.png", image_bytes, "image/png")},
     )
     if use_caption != full and extra_text:
         send_telegram_text(extra_text)
+    return result.get("message_id")
 
 
 def _safe_join_lines(header: str, lines: list[str], max_len: int = 3900) -> str:
@@ -676,6 +682,116 @@ def should_scan(state: dict[str, Any], df: pd.DataFrame, symbol: str, tf: str) -
     max_age = max(60, min(tf_min, 180))  # 30m/1h：60 分鐘內；4h/1d：3 小時內
     return age_min <= max_age
 
+
+
+# -------------------- 追蹤已推播的訊號 --------------------
+MONITOR_TF = {"15m": "5m", "30m": "5m", "1h": "5m", "2h": "15m", "4h": "15m", "1d": "1h"}
+NOTIFY_EVENTS = set(os.getenv("NOTIFY_EVENTS", "broken").split(","))  # 想多收通知可加 triggered,expired,stop,target
+MAX_TRACK_BARS = int(os.getenv("MAX_TRACK_BARS", "30"))  # 進場後最多追蹤幾根訊號週期 K 線
+
+
+def _evaluate_signal(sig: dict[str, Any], candles: list[list[float]], now_ms: int) -> list[tuple[str, str]]:
+    """
+    依序走過訊號之後的小週期 K 線，回傳發生的事件 [(事件, 說明)]，並更新 sig 的狀態。
+    事件：triggered（掛單觸發）、broken（進場前就破壞）、expired（逾時沒觸發）、
+          stop（打到止損）、target（達到止盈）、timeout（追蹤太久，靜默結束）
+    同一根 K 線同時碰到兩個價位時，一律用對你比較不利的那個判定。
+    """
+    events: list[tuple[str, str]] = []
+    long_ = sig["direction"] == "long"
+    entry, sl, tp = sig["entry"], sig["stop_loss"], sig["take_profit"]
+    tf_ms = TF_MINUTES_MAP.get(sig["tf"], 30) * 60_000
+    for ts, _o, high, low, _c, *_ in candles:
+        if ts < sig["signal_close_ms"] or ts < sig.get("triggered_ms", 0):
+            continue
+        hit_sl = low <= sl if long_ else high >= sl
+        hit_tp = high >= tp if long_ else low <= tp
+        if not sig["triggered"]:
+            if sig["entry_type"] == "突破掛單":
+                hit_entry = high >= entry if long_ else low <= entry
+            else:  # 回踩限價
+                hit_entry = low <= entry if long_ else high >= entry
+            if hit_sl and not (sig["entry_type"] == "回踩限價" and hit_entry):
+                events.append(("broken", f"還沒到入場價 {_fmt_price(entry)}，價格就{'跌破' if long_ else '突破'}"
+                                         f"型態失效位 {_fmt_price(sl)}，型態已被破壞，這筆計畫取消。"))
+                return events
+            if hit_entry:
+                sig["triggered"] = True
+                sig["triggered_ms"] = ts
+                events.append(("triggered", f"價格已到入場價 {_fmt_price(entry)}，{sig['entry_type']}已觸發，"
+                                            f"止損 {_fmt_price(sl)}／止盈 {_fmt_price(tp)}。"))
+                if hit_sl:  # 同一根就碰到止損
+                    events.append(("stop", f"觸發後同一根 K 線內就打到止損 {_fmt_price(sl)}。"))
+                    return events
+                continue
+            if ts >= sig["expire_ms"]:
+                events.append(("expired", f"到有效時間都沒有碰到入場價 {_fmt_price(entry)}，這筆計畫作廢。"))
+                return events
+            continue
+        if hit_sl:
+            events.append(("stop", f"已打到止損 {_fmt_price(sl)}" + ("（同一根 K 線也碰到止盈，保守以止損計）" if hit_tp else "") + "。"))
+            return events
+        if hit_tp:
+            events.append(("target", f"已達到止盈 {_fmt_price(tp)}。"))
+            return events
+    start = sig.get("triggered_ms") or sig["signal_close_ms"]
+    if sig["triggered"] and now_ms - start > MAX_TRACK_BARS * tf_ms:
+        events.append(("timeout", "追蹤時間到，未碰到止損或止盈，停止追蹤。"))
+    elif not sig["triggered"] and now_ms >= sig["expire_ms"]:
+        events.append(("expired", f"到有效時間都沒有碰到入場價 {_fmt_price(entry)}，這筆計畫作廢。"))
+    return events
+
+
+def monitor_active_signals(
+    state: dict[str, Any], exchange: ccxt.Exchange, fallback_exchange: ccxt.Exchange | None
+) -> None:
+    active: dict[str, Any] = state.get("active", {})
+    if not active:
+        return
+    now_ms = int(time.time() * 1000)
+    icons = {"triggered": "🔔 掛單已觸發", "broken": "⚠️ 型態破壞", "expired": "⌛ 計畫作廢",
+             "stop": "❌ 打到止損", "target": "✅ 達到止盈"}
+    for sid in list(active):
+        sig = active[sid]
+        mtf = MONITOR_TF.get(sig["tf"], "5m")
+        candles = None
+        for ex in (exchange, fallback_exchange):
+            if ex is None:
+                continue
+            try:
+                candles = ex.fetch_ohlcv(sig["symbol"], timeframe=mtf, since=sig["signal_close_ms"], limit=1000)
+                break
+            except Exception as exc:
+                print(f"[追蹤] {sig['symbol']} {sig['tf']} 抓 {mtf} K 線失敗: {_redact(str(exc))[:100]}")
+        if candles is None:
+            continue
+        events = _evaluate_signal(sig, candles, now_ms)
+        last_px = candles[-1][4] if candles else None
+        dir_txt = "做多" if sig["direction"] == "long" else "做空"
+        done = any(ev != "triggered" for ev, _ in events)
+        # 只通知「型態破壞」；觸發、作廢、止損、止盈只在背景處理（解除冷卻），不發 Telegram
+        shown = [(ev, d) for ev, d in events if ev in NOTIFY_EVENTS]
+        for ev, detail in events:
+            print(f"[追蹤] {sig['symbol']} {sig['tf']} {ev}: {detail}")
+        if shown:
+            last_ev = shown[-1][0]  # 同一輪有多個事件就合併成一則，標題用最後的結果
+            extra = ""
+            if last_ev in ("stop", "target"):
+                px = sig["stop_loss"] if last_ev == "stop" else sig["take_profit"]
+                pct = (px - sig["entry"]) / sig["entry"] * (1 if sig["direction"] == "long" else -1) * 100
+                extra = f"\n損益約 {pct:+.2f}%（{sig.get('lev', 1)}x 約 {pct * sig.get('lev', 1):+.0f}% 保證金）"
+            now_txt = f"\n目前價格 {_fmt_price(last_px)}" if last_px else ""
+            text = (
+                f"{icons[last_ev]}｜<b>{html.escape(sig['symbol'])} ({sig['tf']})</b>\n"
+                f"{html.escape(str(sig.get('pattern') or ''))} {dir_txt}：{''.join(d for _, d in shown)}{extra}{now_txt}"
+            )
+            send_telegram_text(text, reply_to=sig.get("msg_id"))
+        if done:
+            active.pop(sid, None)
+            rec = state["sent"].get(sig["sent_key"])
+            if isinstance(rec, dict) and abs(float(rec.get("ts", 0)) - sig["sent_ts"]) < 1:
+                state["sent"].pop(sig["sent_key"], None)  # 訊號結束就解除冷卻，可以重新找新型態
+    save_state(state)
 
 # -------------------- 主流程 --------------------
 def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame, raw_chart: bytes) -> list[str]:
@@ -780,12 +896,30 @@ def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame,
     )
     analysis = f"• <b>AI 分析</b>：{summary_safe}\n<i>以上為 AI 判讀，不是投資建議，請自行控管風險。</i>"
     with _send_lock:
-        send_telegram_photo(marked_chart, caption, analysis)
+        msg_id = send_telegram_photo(marked_chart, caption, analysis)
 
+    now_ts = time.time()
     with _state_lock:
         state["sent"][key] = {
             "pattern": s1.get("pattern_name"), "direction": direction,
-            "entry": entry_p, "ts": time.time(),
+            "entry": entry_p, "ts": now_ts,
+        }
+        # 反向訊號提醒：同一個幣還有追蹤中的相反方向訊號
+        for old in state["active"].values():
+            if old["symbol"] == symbol and old["direction"] != direction:
+                warn = (
+                    f"🔄 <b>出現反向訊號｜{html.escape(symbol)}</b>\n"
+                    f"{tf} 剛出現「{pat_name}」{'做多' if direction == 'long' else '做空'}訊號，"
+                    f"和這筆 {old['tf']} {'做多' if old['direction'] == 'long' else '做空'}計畫方向相反，請留意。"
+                )
+                with _send_lock:
+                    send_telegram_text(warn, reply_to=old.get("msg_id"))
+        state["active"][f"{key}|{int(now_ts)}"] = {
+            "symbol": symbol, "tf": tf, "pattern": s1.get("pattern_name"), "direction": direction,
+            "entry_type": entry_type, "entry": entry_p, "stop_loss": sl_p, "take_profit": tp_p, "lev": lev,
+            "signal_close_ms": int((df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).timestamp() * 1000),
+            "expire_ms": int(expire_dt.timestamp() * 1000),
+            "triggered": entry_type == "市價進場", "msg_id": msg_id, "sent_key": key, "sent_ts": now_ts,
         }
         save_state(state)
     badge = f"🔥✅ 已發圖（{risk_score}/10）" if is_high else f"✅ 已發圖（{pat_name}，{risk_score}/10）"
@@ -810,6 +944,12 @@ def run(ignore_time_window: bool = False) -> None:
     status_lines: list[str] = []
     error_lines: list[str] = []
     jobs: list[tuple[str, str, pd.DataFrame, bytes]] = []
+
+    # ---- 第零步：先檢查之前推過的訊號有沒有變化 ----
+    try:
+        monitor_active_signals(state, exchange, fallback_exchange)
+    except Exception as exc:
+        print(f"[追蹤失敗] {_redact(str(exc))}")
 
     # ---- 第一步：抓資料、畫底圖（很快，依序做） ----
     for raw_symbol in SYMBOLS:
@@ -836,10 +976,14 @@ def run(ignore_time_window: bool = False) -> None:
                     status_lines.append(f"• <b>{short_sym} ({tf})</b>：K 線太少（{len(df)} 根），略過")
                     continue
                 if not force and not should_scan(state, df, symbol, tf):
+                    last_close = (df["dt"].iloc[-1] + pd.Timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW)
+                    print(f"[略過] {symbol} {tf} 最新已收盤 K 棒 {last_close:%m-%d %H:%M} 已掃過或收盤太久")
                     continue
 
                 df = add_indicators(df)
                 state["scanned"][key] = int(df["timestamp"].iloc[-1])
+                last_close = (df["dt"].iloc[-1] + pd.Timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW)
+                print(f"[送 AI 分析] {symbol} {tf}（K 棒收盤 {last_close:%m-%d %H:%M}）")
                 jobs.append((symbol, tf, df, render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI)))
             except Exception as exc:
                 err_msg = f"• <b>{short_sym} ({tf})</b>：❌ 錯誤（{html.escape(_redact(str(exc))[:120])}）"
@@ -868,7 +1012,22 @@ def run(ignore_time_window: bool = False) -> None:
     save_state(state)
     print(f"[完成] 總耗時 {time.time() - t0:.0f}s")
 
-    # 想每輪都收到回報，把條件改成：if user_query or error_lines or status_lines:
+    # 同時跑完成順序會亂，依設定的幣種 / 週期順序排好
+    sym_order = [x.strip().split("/")[0] for x in SYMBOLS]
+    tf_order = [x.strip() for x in TIMEFRAMES]
+
+    def _sort_key(line: str) -> tuple[int, int]:
+        m = re.match(r"• <b>(.+?) \((.+?)\)</b>", line)
+        if not m:
+            return (999, 999)
+        s_ = m.group(1)
+        t_ = m.group(2)
+        return (sym_order.index(s_) if s_ in sym_order else 999, tf_order.index(t_) if t_ in tf_order else 999)
+
+    status_lines.sort(key=_sort_key)
+    print("\n".join(re.sub(r"</?\w+>", "", x) for x in status_lines) or "本輪沒有需要掃描的 K 棒。")
+
+    # Telegram 只推訊號；體檢清單只有傳 /check 才發，出錯時只列錯誤項目
     if user_query or error_lines:
         now_tw = datetime.now(TZ_TW).strftime("%m-%d %H:%M")
         header = (
@@ -879,7 +1038,8 @@ def run(ignore_time_window: bool = False) -> None:
             header += f"收到指令：「<i>{html.escape(user_query[:30])}</i>」\n\n"
         else:
             header += "⚠️ <b>偵測到部分項目異常：</b>\n\n"
-        full_text = _safe_join_lines(header, status_lines) if status_lines else header + "本輪沒有需要掃描的 K 棒。"
+        report_lines = status_lines if user_query else error_lines
+        full_text = _safe_join_lines(header, report_lines) if report_lines else header + "本輪沒有需要掃描的 K 棒。"
         send_telegram_text(full_text)
 
 
