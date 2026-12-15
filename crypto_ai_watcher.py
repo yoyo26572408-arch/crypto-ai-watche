@@ -615,11 +615,21 @@ def check_telegram_check_command(state: dict[str, Any]) -> str | None:
 
 def _tg_post(method: str, **kwargs: Any) -> dict[str, Any]:
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
-    for attempt in range(3):
-        resp = requests.post(url, timeout=30, **kwargs)
+    for attempt in range(1, 5):
+        try:
+            resp = requests.post(url, timeout=30, **kwargs)
+        except requests.exceptions.RequestException as exc:  # 連線被重置、逾時等網路問題 → 等一下再試
+            if attempt == 4:
+                raise RuntimeError(f"Telegram {method} 網路連線失敗（已重試 4 次）: {type(exc).__name__}") from None
+            print(f"[Telegram 重試 {attempt}/4] {type(exc).__name__}")
+            time.sleep(3 * attempt)
+            continue
         if resp.status_code == 429:
             wait = int(resp.json().get("parameters", {}).get("retry_after", 5))
             time.sleep(wait + 1)
+            continue
+        if resp.status_code >= 500 and attempt < 4:
+            time.sleep(3 * attempt)
             continue
         if resp.status_code != 200:
             raise RuntimeError(f"Telegram {method} 失敗 {resp.status_code}: {resp.text[:150]}")
@@ -653,7 +663,10 @@ def send_telegram_photo(image_bytes: bytes, caption: str, extra_text: str = "") 
         files={"photo": ("chart.png", image_bytes, "image/png")},
     )
     if use_caption != full and extra_text:
-        send_telegram_text(extra_text)
+        try:  # 圖已經發出去了，補充文字失敗不要讓整筆重來（避免重複推播）
+            send_telegram_text(extra_text, reply_to=result.get("message_id"))
+        except Exception as exc:
+            print(f"[Telegram 補充文字失敗] {_redact(str(exc))}")
     return result.get("message_id")
 
 
@@ -792,6 +805,36 @@ def monitor_active_signals(
             if isinstance(rec, dict) and abs(float(rec.get("ts", 0)) - sig["sent_ts"]) < 1:
                 state["sent"].pop(sig["sent_key"], None)  # 訊號結束就解除冷卻，可以重新找新型態
     save_state(state)
+
+# -------------------- 錯誤處理 --------------------
+ERROR_ALERT_AFTER = int(os.getenv("ERROR_ALERT_AFTER", "2"))  # 同一組連續失敗幾次才發 Telegram 通知
+
+
+def _record_failure(
+    state: dict[str, Any], symbol: str, tf: str, exc: Exception, status_lines: list[str], error_lines: list[str]
+) -> None:
+    """
+    出錯時：取消「已掃描」標記，下一輪會重掃同一根 K 棒；
+    偶發的網路錯誤只記在紀錄裡，同一組連續失敗 ERROR_ALERT_AFTER 次才推 Telegram。
+    """
+    key = f"{symbol}|{tf}"
+    raw = _redact(str(exc))
+    if "Connection" in raw or "Timeout" in raw or "timed out" in raw:
+        reason = "網路連線中斷（已自動重試）"
+    else:
+        reason = raw[:120]
+    with _state_lock:
+        state["scanned"].pop(key, None)
+        fails = state.setdefault("fails", {})
+        rec = fails.get(key) or {}
+        count = rec.get("count", 0) + 1 if time.time() - rec.get("ts", 0) < 3 * 3600 else 1
+        fails[key] = {"count": count, "ts": time.time()}
+    err_msg = f"• <b>{html.escape(symbol.split('/')[0])} ({tf})</b>：❌ {html.escape(reason)}（連續 {count} 次）"
+    status_lines.append(err_msg)
+    if count >= ERROR_ALERT_AFTER:
+        error_lines.append(err_msg)
+    print(f"[錯誤 {count} 次] {symbol} {tf}: {raw}")
+
 
 # -------------------- 主流程 --------------------
 def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame, raw_chart: bytes) -> list[str]:
@@ -986,10 +1029,7 @@ def run(ignore_time_window: bool = False) -> None:
                 print(f"[送 AI 分析] {symbol} {tf}（K 棒收盤 {last_close:%m-%d %H:%M}）")
                 jobs.append((symbol, tf, df, render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI)))
             except Exception as exc:
-                err_msg = f"• <b>{short_sym} ({tf})</b>：❌ 錯誤（{html.escape(_redact(str(exc))[:120])}）"
-                status_lines.append(err_msg)
-                error_lines.append(err_msg)
-                print(f"[錯誤] {symbol} {tf} 抓資料失敗: {_redact(str(exc))}")
+                _record_failure(state, symbol, tf, exc, status_lines, error_lines)
     save_state(state)
     print(f"[資料準備完成] {len(jobs)} 組要給 AI 分析，同時跑 {MAX_WORKERS} 組（{time.time() - t0:.0f}s）")
 
@@ -1000,14 +1040,9 @@ def run(ignore_time_window: bool = False) -> None:
             symbol, tf = futures[fut]
             try:
                 status_lines.extend(fut.result())
+                state.setdefault("fails", {}).pop(f"{symbol}|{tf}", None)
             except Exception as exc:
-                err_msg = (
-                    f"• <b>{html.escape(symbol.split('/')[0])} ({tf})</b>："
-                    f"❌ 錯誤（{html.escape(_redact(str(exc))[:120])}）"
-                )
-                status_lines.append(err_msg)
-                error_lines.append(err_msg)
-                print(f"[錯誤] {symbol} {tf} 處理失敗: {_redact(str(exc))}")
+                _record_failure(state, symbol, tf, exc, status_lines, error_lines)
 
     save_state(state)
     print(f"[完成] 總耗時 {time.time() - t0:.0f}s")
