@@ -12,7 +12,9 @@ import io
 import json
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
@@ -43,9 +45,12 @@ MIN_RR = float(os.getenv("MIN_RR", "1.5"))                            # 最低�
 MAX_ENTRY_ATR = float(os.getenv("MAX_ENTRY_ATR", "1.5"))              # 進場點離現價最多幾倍 ATR
 HISTORY_FILE = Path(os.getenv("HISTORY_FILE", "state/sent_history.json"))
 CHECK_MAX_AGE_MIN = int(os.getenv("CHECK_MAX_AGE_MIN", "120"))        # 太舊的 /check 指令不理
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))                      # 同時分析幾組；遇到 429 限流就調低
+CHART_DPI_AI = int(os.getenv("CHART_DPI_AI", "90"))                   # 給 AI 看的圖解析度，越小越快
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low")     # AI 思考深度 low/high，留空=模型預設
 GEMINI_FALLBACK_MODELS = os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.1-flash-lite,gemini-flash-latest").split(",")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -55,6 +60,9 @@ TF_MINUTES_MAP = {"15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 14
 COOLDOWN_HOURS_MAP = {"15m": 2, "30m": 3, "1h": 6, "2h": 10, "4h": 16, "1d": 48}
 TZ_TW = timezone(timedelta(hours=8))
 CAPTION_LIMIT = 1000  # Telegram 圖片說明上限 1024 字，留點餘裕
+_state_lock = threading.Lock()
+_send_lock = threading.Lock()
+_render_lock = threading.Lock()
 
 
 # -------------------- 小工具：把 AI 回傳的亂值安全轉型 --------------------
@@ -270,20 +278,23 @@ def _call_gemini(parts: list[dict[str, Any]]) -> dict[str, Any]:
 
     models = [m.strip() for m in [GEMINI_MODEL, *GEMINI_FALLBACK_MODELS] if m.strip()]
     headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}  # key 放 header，不放網址
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
-    }
+    gen_cfg: dict[str, Any] = {"responseMimeType": "application/json"}
+    if GEMINI_THINKING_LEVEL:
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING_LEVEL}  # 少想一點 = 快很多
     last_err = "Gemini API 呼叫失敗"
     for model_name in dict.fromkeys(models):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        for attempt in range(1, 3):
-            time.sleep(2.0)
+        cfg = dict(gen_cfg)
+        for attempt in range(1, 4):
+            payload = {"contents": [{"parts": parts}], "generationConfig": cfg}
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=(10, 90))
             except requests.exceptions.RequestException as exc:
                 last_err = f"{model_name} 連線失敗: {type(exc).__name__}"
-                time.sleep(5 * attempt)
+                time.sleep(3 * attempt)
+                continue
+            if resp.status_code == 400 and "thinkingConfig" in cfg:
+                cfg.pop("thinkingConfig")  # 這個模型不支援思考深度設定，拿掉再試
                 continue
             if resp.status_code in (400, 404):
                 last_err = f"{model_name} 回 {resp.status_code}（模型名稱錯誤或不支援）"
@@ -291,8 +302,9 @@ def _call_gemini(parts: list[dict[str, Any]]) -> dict[str, Any]:
                 break
             if resp.status_code in (429, 500, 502, 503, 504):
                 last_err = f"{model_name} 回 {resp.status_code}"
-                print(f"[Gemini] {last_err}，等待 {5 * attempt}s")
-                time.sleep(5 * attempt)
+                retry_s = _to_float(resp.headers.get("Retry-After")) or 5 * attempt
+                print(f"[Gemini] {last_err}，等待 {retry_s:.0f}s")
+                time.sleep(min(retry_s, 60))
                 continue
             if resp.status_code != 200:
                 last_err = f"{model_name} 回 {resp.status_code}"
@@ -666,7 +678,125 @@ def should_scan(state: dict[str, Any], df: pd.DataFrame, symbol: str, tf: str) -
 
 
 # -------------------- 主流程 --------------------
+def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame, raw_chart: bytes) -> list[str]:
+    """單一幣種 + 週期：AI 兩關 → 驗證 → 推播。會在多執行緒中同時跑"""
+    out: list[str] = []
+    short_sym = html.escape(symbol.split("/")[0])
+    key = f"{symbol}|{tf}"
+    s1 = stage1_detect_pattern_from_chart(symbol, tf, df, raw_chart)
+    if not _to_bool(s1.get("has_pattern")):
+        out.append(f"• <b>{short_sym} ({tf})</b>：無明確型態")
+        print(f"[第一關過濾] {symbol} {tf} 無明確型態")
+        return out
+
+    pat_name = html.escape(str(s1.get("pattern_name") or "未命名型態"))
+    bias_raw = str(s1.get("bias") or "待突破確認")
+    print(f"[第一關命中] {symbol} {tf}: {pat_name} ({bias_raw})")
+
+    s2 = stage2_score_risk_and_plan(symbol, tf, df, raw_chart, s1)
+    risk_score = max(0, min(10, _to_int(s2.get("risk_score"), 0)))
+    if risk_score < MIN_AI_CONFIDENCE:
+        out.append(
+            f"• <b>{short_sym} ({tf})</b>：🟡 有「{pat_name}」但評分 {risk_score}/10（未達 {MIN_AI_CONFIDENCE}）"
+        )
+        print(f"[第二關過濾] {symbol} {tf} {pat_name} 評分 {risk_score}/10")
+        return out
+
+    # ---- 方向：以第二關為準，沒給才看第一關；都不明確就不推 ----
+    dir_raw = str(s2.get("direction") or "")
+    if "多" in dir_raw or "long" in dir_raw.lower():
+        direction = "long"
+    elif "空" in dir_raw or "short" in dir_raw.lower():
+        direction = "short"
+    elif "偏多" in bias_raw:
+        direction = "long"
+    elif "偏空" in bias_raw:
+        direction = "short"
+    else:
+        out.append(f"• <b>{short_sym} ({tf})</b>：⚠️ AI 沒給出明確多空方向，不推播")
+        return out
+
+    last_price = float(df["close"].iloc[-1])
+    atr = float(df["atr"].iloc[-1])
+    entry_type = str(s2.get("entry_type") or "")
+    if "突破" in entry_type:
+        entry_type = "突破掛單"
+    elif "回踩" in entry_type or "限價" in entry_type:
+        entry_type = "回踩限價"
+    else:
+        entry_type = "市價進場"
+
+    entry_p = last_price if entry_type == "市價進場" else _to_float(s2.get("entry"))
+    sl_p = _to_float(s2.get("stop_loss"))
+    tp_p = _to_float(s2.get("take_profit"))
+    if entry_p is None or sl_p is None or tp_p is None:
+        out.append(f"• <b>{short_sym} ({tf})</b>：⚠️ AI 點位缺漏，不推播")
+        return out
+
+    ok, reason = _validate_trade_plan(direction, entry_p, sl_p, tp_p, last_price, atr)
+    if ok and entry_type == "突破掛單":
+        if (direction == "long" and entry_p <= last_price) or (direction == "short" and entry_p >= last_price):
+            entry_type = "市價進場"  # 價格已經過了突破點，視同現在進場
+            entry_p = last_price
+            ok, reason = _validate_trade_plan(direction, entry_p, sl_p, tp_p, last_price, atr)
+    if not ok:
+        out.append(f"• <b>{short_sym} ({tf})</b>：⚠️ 點位校驗未通過（{html.escape(reason)}）")
+        print(f"[點位校驗過濾] {symbol} {tf}: {reason}")
+        return out
+
+    rr = abs(tp_p - entry_p) / abs(entry_p - sl_p)
+    lev, sl_dist_pct, margin_loss_pct = _suggest_leverage(entry_p, sl_p)
+    tf_mins = TF_MINUTES_MAP.get(tf, 30)
+    close_dt = (df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).to_pydatetime().astimezone(TZ_TW)
+    valid_bars = max(1, min(6, _to_int(s2.get("valid_bars"), 3)))
+    expire_dt = close_dt + timedelta(minutes=tf_mins * valid_bars)
+    risk_lvl = html.escape(str(s2.get("risk_level") or ""))
+    cond_safe = html.escape(str(s2.get("entry_condition") or "")[:120])
+    summary_safe = html.escape(str(s2.get("summary") or "")[:300])
+    dir_label = "🟢 做多 LONG" if direction == "long" else "🔴 做空 SHORT"
+    is_high = risk_score >= HIGH_SCORE
+
+    with _render_lock:  # matplotlib 不是 thread-safe，畫圖時排隊
+        marked_chart = render_chart_png(
+            df, symbol, tf, entry=entry_p, stop_loss=sl_p, take_profit=tp_p,
+            trend_lines=s1.get("trend_lines"), high_score=risk_score if is_high else None,
+        )
+    title = (
+        f"🔥 <b>【AI 高分精選 {risk_score}/10】{html.escape(symbol)} ({tf})</b>\n"
+        if is_high else f"🔔 <b>AI 型態警報｜{html.escape(symbol)} ({tf})</b>\n"
+    )
+    caption = (
+        title
+        + f"• <b>方向</b>：{dir_label}\n"
+        + f"• <b>型態</b>：{pat_name}（{html.escape(bias_raw)}）\n"
+        + f"• <b>AI 評分</b>：{risk_score}/10（{risk_lvl}）\n"
+        + f"• <b>現價</b>：{_fmt_price(last_price)}（K 棒收盤 {close_dt:%m-%d %H:%M}）\n"
+        + f"• <b>進場方式</b>：{entry_type}"
+        + (f"｜{cond_safe}" if cond_safe else "") + "\n"
+        + f"• <b>入場</b> <code>{_fmt_price(entry_p)}</code> ｜ <b>止損</b> <code>{_fmt_price(sl_p)}</code> ｜ "
+        + f"<b>止盈</b> <code>{_fmt_price(tp_p)}</code>（R:R 1:{rr:.1f}）\n"
+        + f"• <b>有效至</b>：{expire_dt:%m-%d %H:%M}（{valid_bars} 根 {tf} K 線內，過了就作廢）\n"
+        + f"• <b>建議倍率</b>：<code>{lev}x</code>（止損距離 {sl_dist_pct:.2f}%，打損約虧保證金 {margin_loss_pct:.0f}%）"
+    )
+    analysis = f"• <b>AI 分析</b>：{summary_safe}\n<i>以上為 AI 判讀，不是投資建議，請自行控管風險。</i>"
+    with _send_lock:
+        send_telegram_photo(marked_chart, caption, analysis)
+
+    with _state_lock:
+        state["sent"][key] = {
+            "pattern": s1.get("pattern_name"), "direction": direction,
+            "entry": entry_p, "ts": time.time(),
+        }
+        save_state(state)
+    badge = f"🔥✅ 已發圖（{risk_score}/10）" if is_high else f"✅ 已發圖（{pat_name}，{risk_score}/10）"
+    out.append(f"• <b>{short_sym} ({tf})</b>：{badge}")
+    print(f"[已推播] {symbol} {tf}: {direction} 評分 {risk_score}/10, 建議 {lev}x")
+
+    return out
+
+
 def run(ignore_time_window: bool = False) -> None:
+    t0 = time.time()
     state = load_state()
     user_query = check_telegram_check_command(state)
     if user_query:
@@ -679,7 +809,9 @@ def run(ignore_time_window: bool = False) -> None:
 
     status_lines: list[str] = []
     error_lines: list[str] = []
+    jobs: list[tuple[str, str, pd.DataFrame, bytes]] = []
 
+    # ---- 第一步：抓資料、畫底圖（很快，依序做） ----
     for raw_symbol in SYMBOLS:
         symbol = raw_symbol.strip()
         if not symbol:
@@ -708,123 +840,33 @@ def run(ignore_time_window: bool = False) -> None:
 
                 df = add_indicators(df)
                 state["scanned"][key] = int(df["timestamp"].iloc[-1])
-                save_state(state)
-
-                raw_chart = render_chart_png(df, symbol, tf, dpi=110)
-                s1 = stage1_detect_pattern_from_chart(symbol, tf, df, raw_chart)
-                if not _to_bool(s1.get("has_pattern")):
-                    status_lines.append(f"• <b>{short_sym} ({tf})</b>：無明確型態")
-                    print(f"[第一關過濾] {symbol} {tf} 無明確型態")
-                    continue
-
-                pat_name = html.escape(str(s1.get("pattern_name") or "未命名型態"))
-                bias_raw = str(s1.get("bias") or "待突破確認")
-                print(f"[第一關命中] {symbol} {tf}: {pat_name} ({bias_raw})")
-
-                s2 = stage2_score_risk_and_plan(symbol, tf, df, raw_chart, s1)
-                risk_score = max(0, min(10, _to_int(s2.get("risk_score"), 0)))
-                if risk_score < MIN_AI_CONFIDENCE:
-                    status_lines.append(
-                        f"• <b>{short_sym} ({tf})</b>：🟡 有「{pat_name}」但評分 {risk_score}/10（未達 {MIN_AI_CONFIDENCE}）"
-                    )
-                    print(f"[第二關過濾] {symbol} {tf} {pat_name} 評分 {risk_score}/10")
-                    continue
-
-                # ---- 方向：以第二關為準，沒給才看第一關；都不明確就不推 ----
-                dir_raw = str(s2.get("direction") or "")
-                if "多" in dir_raw or "long" in dir_raw.lower():
-                    direction = "long"
-                elif "空" in dir_raw or "short" in dir_raw.lower():
-                    direction = "short"
-                elif "偏多" in bias_raw:
-                    direction = "long"
-                elif "偏空" in bias_raw:
-                    direction = "short"
-                else:
-                    status_lines.append(f"• <b>{short_sym} ({tf})</b>：⚠️ AI 沒給出明確多空方向，不推播")
-                    continue
-
-                last_price = float(df["close"].iloc[-1])
-                atr = float(df["atr"].iloc[-1])
-                entry_type = str(s2.get("entry_type") or "")
-                if "突破" in entry_type:
-                    entry_type = "突破掛單"
-                elif "回踩" in entry_type or "限價" in entry_type:
-                    entry_type = "回踩限價"
-                else:
-                    entry_type = "市價進場"
-
-                entry_p = last_price if entry_type == "市價進場" else _to_float(s2.get("entry"))
-                sl_p = _to_float(s2.get("stop_loss"))
-                tp_p = _to_float(s2.get("take_profit"))
-                if entry_p is None or sl_p is None or tp_p is None:
-                    status_lines.append(f"• <b>{short_sym} ({tf})</b>：⚠️ AI 點位缺漏，不推播")
-                    continue
-
-                ok, reason = _validate_trade_plan(direction, entry_p, sl_p, tp_p, last_price, atr)
-                if ok and entry_type == "突破掛單":
-                    if (direction == "long" and entry_p <= last_price) or (direction == "short" and entry_p >= last_price):
-                        entry_type = "市價進場"  # 價格已經過了突破點，視同現在進場
-                        entry_p = last_price
-                        ok, reason = _validate_trade_plan(direction, entry_p, sl_p, tp_p, last_price, atr)
-                if not ok:
-                    status_lines.append(f"• <b>{short_sym} ({tf})</b>：⚠️ 點位校驗未通過（{html.escape(reason)}）")
-                    print(f"[點位校驗過濾] {symbol} {tf}: {reason}")
-                    continue
-
-                rr = abs(tp_p - entry_p) / abs(entry_p - sl_p)
-                lev, sl_dist_pct, margin_loss_pct = _suggest_leverage(entry_p, sl_p)
-                tf_mins = TF_MINUTES_MAP.get(tf, 30)
-                close_dt = (df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).to_pydatetime().astimezone(TZ_TW)
-                valid_bars = max(1, min(6, _to_int(s2.get("valid_bars"), 3)))
-                expire_dt = close_dt + timedelta(minutes=tf_mins * valid_bars)
-                risk_lvl = html.escape(str(s2.get("risk_level") or ""))
-                cond_safe = html.escape(str(s2.get("entry_condition") or "")[:120])
-                summary_safe = html.escape(str(s2.get("summary") or "")[:300])
-                dir_label = "🟢 做多 LONG" if direction == "long" else "🔴 做空 SHORT"
-                is_high = risk_score >= HIGH_SCORE
-
-                marked_chart = render_chart_png(
-                    df, symbol, tf, entry=entry_p, stop_loss=sl_p, take_profit=tp_p,
-                    trend_lines=s1.get("trend_lines"), high_score=risk_score if is_high else None,
-                )
-                title = (
-                    f"🔥 <b>【AI 高分精選 {risk_score}/10】{html.escape(symbol)} ({tf})</b>\n"
-                    if is_high else f"🔔 <b>AI 型態警報｜{html.escape(symbol)} ({tf})</b>\n"
-                )
-                caption = (
-                    title
-                    + f"• <b>方向</b>：{dir_label}\n"
-                    + f"• <b>型態</b>：{pat_name}（{html.escape(bias_raw)}）\n"
-                    + f"• <b>AI 評分</b>：{risk_score}/10（{risk_lvl}）\n"
-                    + f"• <b>現價</b>：{_fmt_price(last_price)}（K 棒收盤 {close_dt:%m-%d %H:%M}）\n"
-                    + f"• <b>進場方式</b>：{entry_type}"
-                    + (f"｜{cond_safe}" if cond_safe else "") + "\n"
-                    + f"• <b>入場</b> <code>{_fmt_price(entry_p)}</code> ｜ <b>止損</b> <code>{_fmt_price(sl_p)}</code> ｜ "
-                    + f"<b>止盈</b> <code>{_fmt_price(tp_p)}</code>（R:R 1:{rr:.1f}）\n"
-                    + f"• <b>有效至</b>：{expire_dt:%m-%d %H:%M}（{valid_bars} 根 {tf} K 線內，過了就作廢）\n"
-                    + f"• <b>建議倍率</b>：<code>{lev}x</code>（止損距離 {sl_dist_pct:.2f}%，打損約虧保證金 {margin_loss_pct:.0f}%）"
-                )
-                analysis = f"• <b>AI 分析</b>：{summary_safe}\n<i>以上為 AI 判讀，不是投資建議，請自行控管風險。</i>"
-                send_telegram_photo(marked_chart, caption, analysis)
-
-                state["sent"][key] = {
-                    "pattern": s1.get("pattern_name"), "direction": direction,
-                    "entry": entry_p, "ts": time.time(),
-                }
-                save_state(state)
-                badge = f"🔥✅ 已發圖（{risk_score}/10）" if is_high else f"✅ 已發圖（{pat_name}，{risk_score}/10）"
-                status_lines.append(f"• <b>{short_sym} ({tf})</b>：{badge}")
-                print(f"[已推播] {symbol} {tf}: {direction} 評分 {risk_score}/10, 建議 {lev}x")
-
+                jobs.append((symbol, tf, df, render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI)))
             except Exception as exc:
-                err_safe = html.escape(_redact(str(exc))[:120])
-                err_msg = f"• <b>{short_sym} ({tf})</b>：❌ 錯誤（{err_safe}）"
+                err_msg = f"• <b>{short_sym} ({tf})</b>：❌ 錯誤（{html.escape(_redact(str(exc))[:120])}）"
+                status_lines.append(err_msg)
+                error_lines.append(err_msg)
+                print(f"[錯誤] {symbol} {tf} 抓資料失敗: {_redact(str(exc))}")
+    save_state(state)
+    print(f"[資料準備完成] {len(jobs)} 組要給 AI 分析，同時跑 {MAX_WORKERS} 組（{time.time() - t0:.0f}s）")
+
+    # ---- 第二步：AI 分析（最花時間，多組同時跑） ----
+    with ThreadPoolExecutor(max_workers=max(1, MAX_WORKERS)) as pool:
+        futures = {pool.submit(analyze_combo, state, s, tf, df, chart): (s, tf) for s, tf, df, chart in jobs}
+        for fut in as_completed(futures):
+            symbol, tf = futures[fut]
+            try:
+                status_lines.extend(fut.result())
+            except Exception as exc:
+                err_msg = (
+                    f"• <b>{html.escape(symbol.split('/')[0])} ({tf})</b>："
+                    f"❌ 錯誤（{html.escape(_redact(str(exc))[:120])}）"
+                )
                 status_lines.append(err_msg)
                 error_lines.append(err_msg)
                 print(f"[錯誤] {symbol} {tf} 處理失敗: {_redact(str(exc))}")
 
     save_state(state)
+    print(f"[完成] 總耗時 {time.time() - t0:.0f}s")
 
     # 想每輪都收到回報，把條件改成：if user_query or error_lines or status_lines:
     if user_query or error_lines:
