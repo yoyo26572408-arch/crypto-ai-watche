@@ -37,7 +37,12 @@ SYMBOLS = os.getenv("SYMBOLS", "BTC/USDT:USDT,ETH/USDT:USDT,SOL/USDT:USDT,SUI/US
 TIMEFRAMES = os.getenv("TIMEFRAMES", "30m,1h,4h,1d").split(",")
 CANDLE_LIMIT = 200
 PLOT_BARS = 85
-MIN_AI_CONFIDENCE = int(os.getenv("MIN_AI_CONFIDENCE", "6"))
+MIN_AI_CONFIDENCE = int(os.getenv("MIN_AI_CONFIDENCE", "7"))
+# ---- 提高勝率用的過濾（都可用環境變數調整或關閉） ----
+HTF_FILTER = os.getenv("HTF_FILTER", "against")   # against=不做逆大週期趨勢的單；align=必須同向；off=關閉
+MIN_SL_ATR = float(os.getenv("MIN_SL_ATR", "0.8"))  # 止損至少要離入場幾倍 ATR，太窄容易被洗掉
+RSI_CHASE = float(os.getenv("RSI_CHASE", "75"))     # 市價做多 RSI 高於此值（做空低於 100-此值）視為追高殺低
+VOL_CONFIRM = float(os.getenv("VOL_CONFIRM", "1.2"))  # 突破型態市價進場，訊號 K 棒量要 ≥ 均量幾倍；0=關閉
 HIGH_SCORE = int(os.getenv("HIGH_SCORE", "8"))                       # 達到幾分顯示「高分精選」
 MAX_MARGIN_LOSS_PCT = float(os.getenv("MAX_MARGIN_LOSS_PCT", "0.15"))  # 打到止損約虧保證金比例
 MAX_LEVERAGE = int(os.getenv("MAX_LEVERAGE", "20"))
@@ -56,7 +61,8 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 # ==========================================================================
 
-TF_MINUTES_MAP = {"15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440}
+TF_MINUTES_MAP = {"5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440, "1w": 10080}
+HTF_MAP = {"15m": "1h", "30m": "4h", "1h": "4h", "2h": "1d", "4h": "1d", "1d": "1w"}  # 每個週期參考的大週期
 COOLDOWN_HOURS_MAP = {"15m": 2, "30m": 3, "1h": 6, "2h": 10, "4h": 16, "1d": 48}
 TZ_TW = timezone(timedelta(hours=8))
 CAPTION_LIMIT = 1000  # Telegram 圖片說明上限 1024 字，留點餘裕
@@ -161,6 +167,8 @@ def _validate_trade_plan(
     rr = abs(take_profit - entry) / abs(entry - stop_loss)
     if rr < MIN_RR:
         return False, f"風報比太低 (1:{rr:.2f} < 1:{MIN_RR})"
+    if atr > 0 and abs(entry - stop_loss) < MIN_SL_ATR * atr:
+        return False, f"止損太窄（只有 {abs(entry - stop_loss) / atr:.2f} 倍 ATR，容易被正常波動洗掉）"
     if atr > 0 and abs(entry - last_price) > MAX_ENTRY_ATR * atr:
         return False, f"入場點離現價太遠（{abs(entry - last_price) / atr:.1f} 倍 ATR）"
     return True, ""
@@ -528,8 +536,33 @@ bias 規則：已確認方向填「偏多」或「偏空」；還在等突破填
 
 
 # -------------------- AI 第二關：定方向、時機、點位、評分 --------------------
+def get_htf_trend(
+    exchange: ccxt.Exchange, fallback_exchange: ccxt.Exchange | None, symbol: str, tf: str, cache: dict[str, str]
+) -> str:
+    """大週期趨勢：up / down / range（收盤與 EMA20 都在 EMA50 上方=up，都在下方=down，其餘=range）"""
+    htf = HTF_MAP.get(tf)
+    if not htf:
+        return "range"
+    ck = f"{symbol}|{htf}"
+    if ck in cache:
+        return cache[ck]
+    try:
+        hdf = add_indicators(fetch_ohlcv(exchange, symbol, htf, limit=120, fallback_exchange=fallback_exchange))
+        c, e20, e50 = (float(hdf[x].iloc[-1]) for x in ("close", "ema20", "ema50"))
+        trend = "up" if c > e50 and e20 > e50 else "down" if c < e50 and e20 < e50 else "range"
+    except Exception as exc:
+        print(f"[大週期] {symbol} {htf} 取得失敗，視為盤整: {_redact(str(exc))[:80]}")
+        trend = "range"
+    cache[ck] = trend
+    return trend
+
+
+HTF_TEXT = {"up": "上升趨勢", "down": "下降趨勢", "range": "盤整 / 不明確"}
+
+
 def stage2_score_risk_and_plan(
-    symbol: str, timeframe: str, df: pd.DataFrame, raw_chart_bytes: bytes, stage1_result: dict[str, Any]
+    symbol: str, timeframe: str, df: pd.DataFrame, raw_chart_bytes: bytes, stage1_result: dict[str, Any],
+    htf_trend: str = "range",
 ) -> dict[str, Any]:
     recent = df.tail(25)[["dt", "open", "high", "low", "close", "volume", "ema20", "ema50", "rsi", "atr"]].copy()
     recent["dt"] = recent["dt"].dt.tz_convert(TZ_TW).dt.strftime("%m-%d %H:%M")
@@ -542,6 +575,7 @@ def stage2_score_risk_and_plan(
     prompt = f"""你是極度嚴格的加密貨幣交易風控官。第一關在 {symbol} ({timeframe}) 發現了型態：
 {json.dumps(s1_short, ensure_ascii=False)}
 
+大週期（{HTF_MAP.get(timeframe, timeframe)}）趨勢：{HTF_TEXT.get(htf_trend, "不明確")}。逆大週期趨勢的計畫勝率較低，除非是非常明確的反轉型態，否則 risk_score 請給 5 以下。
 最新收盤價 {_fmt_price(last_price)}，ATR(14) = {_fmt_price(atr)}。最近 25 根 K 線（時間為 UTC+8）：
 {candles_text}
 
@@ -553,7 +587,7 @@ def stage2_score_risk_and_plan(
    - 「突破掛單」：等價格突破/跌破某價位才進
    - 「回踩限價」：等價格回踩到某價位才進
    入場點與現價距離不可超過 {MAX_ENTRY_ATR} 倍 ATR（約 {_fmt_price(MAX_ENTRY_ATR * atr)}）。
-4. 止損放在型態失效的位置（不要只是固定百分比）；止盈依型態量幅目標，風報比至少 1:{max(MIN_RR, 1.8)}。
+4. 止損放在型態失效的位置（不要只是固定百分比），且距離入場至少 {MIN_SL_ATR} 倍 ATR，避免被正常波動洗掉；止盈依型態量幅目標，風報比至少 1:{max(MIN_RR, 1.8)}。
 5. valid_bars：這個計畫在幾根 {timeframe} K 線內有效（1～6 的整數），超過就作廢。
 6. risk_score 1～10 整數，代表你對這筆計畫的信心（不是真實勝率）。
 
@@ -602,7 +636,7 @@ def check_telegram_check_command(state: dict[str, Any]) -> str | None:
             if now - float(msg.get("date", 0)) > CHECK_MAX_AGE_MIN * 60:
                 continue
             text = (msg.get("text") or "").strip()
-            if text.lower().split("@")[0].startswith("/check"):
+            if text.lower().split("@")[0].startswith(("/check", "/stats")):
                 trigger_msg = text
 
         state["tg_offset"] = max(u["update_id"] for u in updates) + 1
@@ -800,11 +834,51 @@ def monitor_active_signals(
             )
             send_telegram_text(text, reply_to=sig.get("msg_id"))
         if done:
+            outcome = {"target": "win", "stop": "loss"}.get(events[-1][0], events[-1][0]) if events else "timeout"
+            state.setdefault("results", []).append({
+                "symbol": sig["symbol"], "tf": sig["tf"], "pattern": sig.get("pattern"), "direction": sig["direction"],
+                "entry_type": sig["entry_type"], "score": sig.get("score"), "rr": sig.get("rr"), "htf": sig.get("htf"),
+                "outcome": outcome, "closed_at": int(time.time()),
+            })
+            state["results"] = state["results"][-500:]
             active.pop(sid, None)
             rec = state["sent"].get(sig["sent_key"])
             if isinstance(rec, dict) and abs(float(rec.get("ts", 0)) - sig["sent_ts"]) < 1:
                 state["sent"].pop(sig["sent_key"], None)  # 訊號結束就解除冷卻，可以重新找新型態
     save_state(state)
+
+
+def build_stats_text(state: dict[str, Any]) -> str:
+    """/stats：統計實際結果。勝率只算有進場的單（止盈 vs 止損）"""
+    res = state.get("results", [])
+    if not res:
+        return "📊 <b>訊號成績</b>\n目前還沒有結束的訊號，累積一段時間後再查。"
+
+    def _line(name: str, rows: list[dict[str, Any]]) -> str:
+        w_ = sum(r["outcome"] == "win" for r in rows)
+        l_ = sum(r["outcome"] == "loss" for r in rows)
+        other = len(rows) - w_ - l_
+        wr = f"{w_ / (w_ + l_) * 100:.0f}%" if w_ + l_ else "—"
+        rr_vals = [r["rr"] for r in rows if r["outcome"] == "win" and r.get("rr")]
+        exp = ""
+        if w_ + l_ and rr_vals:
+            avg_rr = sum(rr_vals) / len(rr_vals)
+            exp = f"，每筆期望值約 {(w_ * avg_rr - l_) / (w_ + l_):+.2f}R"
+        return f"• {html.escape(name)}：勝率 <b>{wr}</b>（{w_} 勝 {l_} 敗，另有 {other} 筆沒進場／作廢）{exp}"
+
+    lines = [_line("全部", res)]
+    for tf in dict.fromkeys(r["tf"] for r in res):
+        lines.append(_line(tf, [r for r in res if r["tf"] == tf]))
+    for lo, hi, name in ((8, 10, "評分 8–10"), (0, 7, "評分 7 以下")):
+        rows = [r for r in res if r.get("score") is not None and lo <= r["score"] <= hi]
+        if rows:
+            lines.append(_line(name, rows))
+    pats: dict[str, list[dict[str, Any]]] = {}
+    for r in res:
+        pats.setdefault(str(r.get("pattern") or "其他"), []).append(r)
+    for name, rows in sorted(pats.items(), key=lambda kv: -len(kv[1]))[:5]:
+        lines.append(_line(name, rows))
+    return "📊 <b>訊號成績（最近 {} 筆）</b>\n".format(len(res)) + "\n".join(lines) + "\n<i>樣本少於 30 筆時，勝率參考價值有限。</i>"
 
 # -------------------- 錯誤處理 --------------------
 ERROR_ALERT_AFTER = int(os.getenv("ERROR_ALERT_AFTER", "2"))  # 同一組連續失敗幾次才發 Telegram 通知
@@ -837,7 +911,9 @@ def _record_failure(
 
 
 # -------------------- 主流程 --------------------
-def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame, raw_chart: bytes) -> list[str]:
+def analyze_combo(
+    state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame, raw_chart: bytes, htf_trend: str = "range"
+) -> list[str]:
     """單一幣種 + 週期：AI 兩關 → 驗證 → 推播。會在多執行緒中同時跑"""
     out: list[str] = []
     short_sym = html.escape(symbol.split("/")[0])
@@ -852,7 +928,7 @@ def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame,
     bias_raw = str(s1.get("bias") or "待突破確認")
     print(f"[第一關命中] {symbol} {tf}: {pat_name} ({bias_raw})")
 
-    s2 = stage2_score_risk_and_plan(symbol, tf, df, raw_chart, s1)
+    s2 = stage2_score_risk_and_plan(symbol, tf, df, raw_chart, s1, htf_trend)
     risk_score = max(0, min(10, _to_int(s2.get("risk_score"), 0)))
     if risk_score < MIN_AI_CONFIDENCE:
         out.append(
@@ -873,6 +949,14 @@ def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame,
         direction = "short"
     else:
         out.append(f"• <b>{short_sym} ({tf})</b>：⚠️ AI 沒給出明確多空方向，不推播")
+        return out
+
+    # ---- 大週期趨勢過濾 ----
+    against = (direction == "long" and htf_trend == "down") or (direction == "short" and htf_trend == "up")
+    not_aligned = (direction == "long" and htf_trend != "up") or (direction == "short" and htf_trend != "down")
+    if (HTF_FILTER == "against" and against) or (HTF_FILTER == "align" and not_aligned):
+        out.append(f"• <b>{short_sym} ({tf})</b>：🚫 逆大週期趨勢（{HTF_MAP.get(tf)} {HTF_TEXT[htf_trend]}），不推播")
+        print(f"[大週期過濾] {symbol} {tf} {direction} vs {htf_trend}")
         return out
 
     last_price = float(df["close"].iloc[-1])
@@ -898,6 +982,17 @@ def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame,
             entry_type = "市價進場"  # 價格已經過了突破點，視同現在進場
             entry_p = last_price
             ok, reason = _validate_trade_plan(direction, entry_p, sl_p, tp_p, last_price, atr)
+    if ok and entry_type == "市價進場":
+        # 追高殺低：RSI 已經很極端還要市價追
+        rsi = _to_float(df["rsi"].iloc[-1]) or 50
+        if (direction == "long" and rsi >= RSI_CHASE) or (direction == "short" and rsi <= 100 - RSI_CHASE):
+            ok, reason = False, f"RSI {rsi:.0f} 過於極端，市價進場等於追高殺低"
+        # 突破型態沒放量：假突破機率高
+        breakout_words = ("突破", "跌破", "三角", "楔形", "旗", "通道", "Sweep", "獵取")
+        vol, vol_ma = float(df["volume"].iloc[-1]), _to_float(df["vol_ma20"].iloc[-1]) or 0
+        if ok and VOL_CONFIRM > 0 and vol_ma > 0 and any(w_ in str(s1.get("pattern_name")) for w_ in breakout_words):
+            if vol < VOL_CONFIRM * vol_ma:
+                ok, reason = False, f"突破量能不足（{vol / vol_ma:.1f} 倍均量 < {VOL_CONFIRM}）"
     if not ok:
         out.append(f"• <b>{short_sym} ({tf})</b>：⚠️ 點位校驗未通過（{html.escape(reason)}）")
         print(f"[點位校驗過濾] {symbol} {tf}: {reason}")
@@ -928,6 +1023,7 @@ def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame,
         title
         + f"• <b>方向</b>：{dir_label}\n"
         + f"• <b>型態</b>：{pat_name}（{html.escape(bias_raw)}）\n"
+        + f"• <b>大週期 {HTF_MAP.get(tf, '')}</b>：{HTF_TEXT.get(htf_trend, '')}\n"
         + f"• <b>AI 評分</b>：{risk_score}/10（{risk_lvl}）\n"
         + f"• <b>現價</b>：{_fmt_price(last_price)}（K 棒收盤 {close_dt:%m-%d %H:%M}）\n"
         + f"• <b>進場方式</b>：{entry_type}"
@@ -963,6 +1059,7 @@ def analyze_combo(state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame,
             "signal_close_ms": int((df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).timestamp() * 1000),
             "expire_ms": int(expire_dt.timestamp() * 1000),
             "triggered": entry_type == "市價進場", "msg_id": msg_id, "sent_key": key, "sent_ts": now_ts,
+            "score": risk_score, "rr": round(rr, 2), "htf": htf_trend,
         }
         save_state(state)
     badge = f"🔥✅ 已發圖（{risk_score}/10）" if is_high else f"✅ 已發圖（{pat_name}，{risk_score}/10）"
@@ -978,6 +1075,10 @@ def run(ignore_time_window: bool = False) -> None:
     user_query = check_telegram_check_command(state)
     if user_query:
         print(f"[收到 Telegram 指令] {user_query}")
+    is_stats = bool(user_query) and user_query.lower().startswith("/stats")
+    if is_stats:
+        send_telegram_text(build_stats_text(state))
+        user_query = None
     force = ignore_time_window or bool(user_query)
 
     exchange = getattr(ccxt, EXCHANGE_ID)({"enableRateLimit": True})
@@ -986,7 +1087,8 @@ def run(ignore_time_window: bool = False) -> None:
 
     status_lines: list[str] = []
     error_lines: list[str] = []
-    jobs: list[tuple[str, str, pd.DataFrame, bytes]] = []
+    jobs: list[tuple[str, str, pd.DataFrame, bytes, str]] = []
+    htf_cache: dict[str, str] = {}
 
     # ---- 第零步：先檢查之前推過的訊號有沒有變化 ----
     try:
@@ -1027,7 +1129,8 @@ def run(ignore_time_window: bool = False) -> None:
                 state["scanned"][key] = int(df["timestamp"].iloc[-1])
                 last_close = (df["dt"].iloc[-1] + pd.Timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW)
                 print(f"[送 AI 分析] {symbol} {tf}（K 棒收盤 {last_close:%m-%d %H:%M}）")
-                jobs.append((symbol, tf, df, render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI)))
+                htf_trend = get_htf_trend(exchange, fallback_exchange, symbol, tf, htf_cache) if HTF_FILTER != "off" else "range"
+                jobs.append((symbol, tf, df, render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI), htf_trend))
             except Exception as exc:
                 _record_failure(state, symbol, tf, exc, status_lines, error_lines)
     save_state(state)
@@ -1035,7 +1138,9 @@ def run(ignore_time_window: bool = False) -> None:
 
     # ---- 第二步：AI 分析（最花時間，多組同時跑） ----
     with ThreadPoolExecutor(max_workers=max(1, MAX_WORKERS)) as pool:
-        futures = {pool.submit(analyze_combo, state, s, tf, df, chart): (s, tf) for s, tf, df, chart in jobs}
+        futures = {
+            pool.submit(analyze_combo, state, s, tf, df, chart, htf): (s, tf) for s, tf, df, chart, htf in jobs
+        }
         for fut in as_completed(futures):
             symbol, tf = futures[fut]
             try:
