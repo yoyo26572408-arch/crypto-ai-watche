@@ -41,7 +41,8 @@ MIN_AI_CONFIDENCE = int(os.getenv("MIN_AI_CONFIDENCE", "7"))
 STRATEGY = os.getenv("STRATEGY", "fib")  # fib=斐波那契（預設）；pattern=舊版型態辨識
 FIB_MIN_LEG_ATR = float(os.getenv("FIB_MIN_LEG_ATR", "4"))   # 波段至少要幾倍 ATR 才算數
 FIB_MAX_BARS_AFTER = int(os.getenv("FIB_MAX_BARS_AFTER", "40"))  # 波段高低點之後最多幾根 K 線內有效
-FIB_PENDING_BARS = int(os.getenv("FIB_PENDING_BARS", "6"))    # 0.618 限價掛單有效幾根 K 線
+FIB_PENDING_BARS = int(os.getenv("FIB_PENDING_BARS", "8"))    # 0.618 限價掛單有效幾根 K 線
+FIB_AT_LEVEL_ATR = float(os.getenv("FIB_AT_LEVEL_ATR", "0.3"))  # 現價離 0.618/0.786 在幾倍 ATR 內＝「剛好在點位」，可現價進場
 FIB_USE_AI = os.getenv("FIB_USE_AI", "1") != "0"              # 斐波那契訊號再給 AI 看圖複審打分
 FIB_LEVELS = (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0)
 # ---- 提高勝率用的過濾（都可用環境變數調整或關閉） ----
@@ -353,6 +354,8 @@ def render_chart_png(
     high_score: int | None = None,
     dpi: int = 180,
     fib: dict[str, Any] | None = None,
+    take_profit2: float | None = None,
+    projection: list[tuple[float, float, str]] | None = None,
 ) -> bytes:
     if "ema20" not in df.columns:
         df = add_indicators(df.copy())
@@ -391,8 +394,10 @@ def render_chart_png(
         return float(v) if chart_min * 0.8 <= float(v) <= chart_max * 1.2 else None
 
     entry_v, sl_v, tp_v = _valid_price(entry), _valid_price(stop_loss), _valid_price(take_profit)
+    tp2_v = _valid_price(take_profit2)
+    proj_ext = max((p[0] for p in projection), default=0) if projection else 0
 
-    all_y = [chart_min, chart_max] + [v for v in (entry_v, sl_v, tp_v) if v is not None]
+    all_y = [chart_min, chart_max] + [v for v in (entry_v, sl_v, tp_v, tp2_v) if v is not None]
     y_min, y_max = min(all_y), max(all_y)
     y_pad = (y_max - y_min) * 0.09 if y_max > y_min else y_max * 0.02
     y_lo, y_hi = y_min - y_pad, y_max + y_pad
@@ -403,7 +408,7 @@ def render_chart_png(
     buf = io.BytesIO()
     fig, axes = mpf.plot(
         ohlcv_df, type="candle", volume=True, panel_ratios=(5, 1.2), addplot=addplots, style=style,
-        title=title_str, figsize=(12.5, 7), xlim=(-1, len(ohlcv_df) + 18), ylim=(y_lo, y_hi),
+        title=title_str, figsize=(12.5, 7), xlim=(-1, len(ohlcv_df) + max(18, proj_ext + 16)), ylim=(y_lo, y_hi),
         returnfig=True, tight_layout=True,
     )
 
@@ -453,7 +458,17 @@ def render_chart_png(
                 linestyle=":", alpha=0.9, zorder=3,
             )
 
-        if tp_v is not None:
+        if projection:  # 預測走勢：現價 → 回撤到入場 → 止盈 1 → 止盈 2
+            xs = [n - 1] + [n - 1 + p[0] for p in projection]
+            ys = [last_price] + [p[1] for p in projection]
+            ax_main.plot(xs, ys, color="#f0b90b", linewidth=1.8, linestyle="--", alpha=0.95, zorder=6)
+            ax_main.scatter(xs[1:], ys[1:], color="#f0b90b", s=22, zorder=7)
+            for (x_, y_), (_, _, lab) in zip(zip(xs[1:], ys[1:]), projection):
+                ax_main.text(
+                    x_, y_, f" {lab}", color="#f0b90b", fontsize=8, va="bottom", ha="center", zorder=8,
+                    bbox=dict(boxstyle="round,pad=0.12", facecolor="#0b0e11", edgecolor="none", alpha=0.7),
+                )
+        elif tp_v is not None:
             start_y = entry_v if entry_v is not None else last_price
             arrow_color = "#0ecb81" if tp_v >= start_y else "#f6465d"
             ax_main.annotate(
@@ -473,10 +488,12 @@ def render_chart_png(
                 va="center", ha="left" if off > 0 else "right", fontweight="bold",
             )
 
-        right_x = n + 1.5
+        right_x = n + 1.5 + proj_ext
         lines_to_draw: list[tuple[str, float, str, str, str]] = []
+        if tp2_v is not None:
+            lines_to_draw.append(("TP2", tp2_v, "#0ecb81", "#0c261d", ":"))
         if tp_v is not None:
-            lines_to_draw.append(("TP", tp_v, "#0ecb81", "#0c261d", "--"))
+            lines_to_draw.append(("TP1" if tp2_v is not None else "TP", tp_v, "#0ecb81", "#0c261d", "--"))
         if entry_v is not None:
             lines_to_draw.append(("Entry", entry_v, "#eaecef", "#1e2329", "-."))
         if sl_v is not None:
@@ -718,7 +735,16 @@ def send_telegram_photo(image_bytes: bytes, caption: str, extra_text: str = "") 
         print("[模擬推播] 未設定 Telegram，訊息內容如下：\n" + caption + "\n" + extra_text)
         return None
     full = caption + ("\n" + extra_text if extra_text else "")
-    use_caption = full if len(full) <= CAPTION_LIMIT else caption[:CAPTION_LIMIT]
+    if len(full) <= CAPTION_LIMIT:
+        use_caption = full
+    else:  # 依「整行」切，避免把 HTML 標籤切壞；放不下的行改成另一則文字
+        use_caption, rest = "", []
+        for line in caption.split("\n"):
+            if not rest and len(use_caption) + len(line) + 1 <= CAPTION_LIMIT:
+                use_caption += ("\n" if use_caption else "") + line
+            else:
+                rest.append(line)
+        extra_text = "\n".join(rest + ([extra_text] if extra_text else []))
     result = _tg_post(
         "sendPhoto",
         data={"chat_id": TELEGRAM_CHAT_ID, "caption": use_caption, "parse_mode": "HTML"},
@@ -945,6 +971,7 @@ def _push_signal(
     risk_score: int, risk_lvl: str, cond: str, summary: str, pattern_name: str, setup_line: str,
     trend_lines: Any = None, htf_trend: str = "range", fib: dict[str, Any] | None = None,
     setup_label: str = "型態", title_word: str = "AI 型態警報", extra_lines: str = "",
+    tp2_p: float | None = None, projection: list[tuple[float, float, str]] | None = None, swing_id: str = "",
 ) -> list[str]:
     """畫標記圖 → 推 Telegram → 記錄冷卻與追蹤（型態版、斐波那契版共用）"""
     key = f"{symbol}|{tf}"
@@ -965,6 +992,7 @@ def _push_signal(
         marked_chart = render_chart_png(
             df, symbol, tf, entry=entry_p, stop_loss=sl_p, take_profit=tp_p,
             trend_lines=trend_lines, high_score=risk_score if is_high else None, fib=fib,
+            take_profit2=tp2_p, projection=projection,
         )
     title = (
         f"🔥 <b>【AI 高分精選 {risk_score}/10】{html.escape(symbol)} ({tf})</b>\n"
@@ -980,7 +1008,8 @@ def _push_signal(
         + f"• <b>進場方式</b>：{entry_type}"
         + (f"｜{cond_safe}" if cond_safe else "") + "\n"
         + f"• <b>入場</b> <code>{_fmt_price(entry_p)}</code> ｜ <b>止損</b> <code>{_fmt_price(sl_p)}</code> ｜ "
-        + f"<b>止盈</b> <code>{_fmt_price(tp_p)}</code>（R:R 1:{rr:.1f}）\n"
+        + (f"<b>止盈1</b> <code>{_fmt_price(tp_p)}</code>（R:R 1:{rr:.1f}）｜ <b>止盈2</b> <code>{_fmt_price(tp2_p)}</code>\n"
+           if tp2_p else f"<b>止盈</b> <code>{_fmt_price(tp_p)}</code>（R:R 1:{rr:.1f}）\n")
         + extra_lines
         + f"• <b>有效至</b>：{expire_dt:%m-%d %H:%M}（{valid_bars} 根 {tf} K 線內，過了就作廢）\n"
         + f"• <b>建議倍率</b>：<code>{lev}x</code>（止損距離 {sl_dist_pct:.2f}%，打損約虧保證金 {margin_loss_pct:.0f}%）"
@@ -992,6 +1021,8 @@ def _push_signal(
     now_ts = time.time()
     with _state_lock:
         state["sent"][key] = {"pattern": pattern_name, "direction": direction, "entry": entry_p, "ts": now_ts}
+        if swing_id:
+            state.setdefault("fib_swings", {})[key] = swing_id  # 同一波段只推一次
         # 反向訊號提醒：同一個幣還有追蹤中的相反方向訊號
         for old in state["active"].values():
             if old["symbol"] == symbol and old["direction"] != direction:
@@ -1154,49 +1185,59 @@ def find_fib_setup(df: pd.DataFrame) -> dict[str, Any] | None:
 
 
 def plan_fib_trade(setup: dict[str, Any], df: pd.DataFrame) -> dict[str, Any] | None:
-    """依目前價格在斐波那契的位置決定：市價進場（回撤區出現止跌/止漲 K 棒）或 0.618 限價掛單"""
+    """
+    一律給「明確的掛單價」：
+      目前回撤 < 0.618 → 掛 0.618；0.618～0.786 之間 → 掛 0.786
+    止損放在下一個更深的斐波那契位外側（0.786 或 0.886），並保證至少 MIN_SL_ATR 倍 ATR。
+    止盈 1 = 波段高/低點（0），止盈 2 = 1.272 延伸。
+    """
     seg, lv, depth, atr = setup["seg"], setup["levels"], setup["depth"], setup["atr"]
     long_ = setup["direction"] == "long"
-    last = seg.iloc[-1]
-    o, h, l, c = (float(last[x]) for x in ("open", "high", "low", "close"))
-    d_now = depth(c)
-    # 最近 3 根最深碰到哪
-    recent = seg.tail(3)
-    d_touch = max(depth(float(x)) for x in (recent["low"] if long_ else recent["high"]))
-    rng = max(h - l, 1e-12)
-    if long_:
-        rejection = c > o and (c - l) / rng >= 0.6        # 收紅且收在 K 棒上半部（下影線止跌）
+    a_, b_ = setup["a"], setup["b"]
+    leg = b_ - a_                         # 上漲波段為正、下跌波段為負
+    at = lambda r: b_ - r * leg           # 斐波那契位 r 的價格
+    last_close = float(seg["close"].iloc[-1])
+    d_now = depth(last_close)
+    # 現價剛好就在 0.618 或 0.786 附近 → 現價進場；否則掛在下一個點位
+    at_level = next(
+        (r for r in (0.618, 0.786) if abs(last_close - at(r)) <= FIB_AT_LEVEL_ATR * atr), None
+    )
+    if at_level is not None:
+        entry_r, sl_r = at_level, (0.786 if at_level == 0.618 else 0.886)
+        entry_type = "市價進場"
+    elif d_now < 0.236:
+        return {"skip": f"目前回撤只有 {d_now:.2f}，離 0.618 太遠，先不掛"}
+    elif d_now < 0.618:
+        entry_r, sl_r, entry_type = 0.618, 0.786, "回踩限價"
+    elif d_now < 0.786:
+        entry_r, sl_r, entry_type = 0.786, 0.886, "回踩限價"
     else:
-        rejection = c < o and (h - c) / rng >= 0.6        # 收黑且收在下半部（上影線止漲）
+        return {"skip": f"目前回撤 {d_now:.2f} 已經太深"}
+    entry = last_close if entry_type == "市價進場" else at(entry_r)
+    sl = at(sl_r) - 0.25 * atr if long_ else at(sl_r) + 0.25 * atr
+    min_dist = MIN_SL_ATR * atr
+    sl = min(sl, entry - min_dist) if long_ else max(sl, entry + min_dist)
+    tp1, tp2 = at(0.0), at(-0.272)
 
-    # 止損：0.786 外側或最近極端價外側，再加 0.25 ATR 緩衝
-    if long_:
-        sl = min(lv[0.786], float(recent["low"].min())) - 0.25 * atr
-    else:
-        sl = max(lv[0.786], float(recent["high"].max())) + 0.25 * atr
-    ext1272 = setup["b"] + 0.272 * (setup["b"] - setup["a"])
-    ext1618 = setup["b"] + 0.618 * (setup["b"] - setup["a"])
-
-    if d_touch >= 0.5 and 0.382 <= d_now <= 0.786 and rejection:
-        zone = "0.618–0.786" if d_touch >= 0.618 else "0.5–0.618 黃金區"
-        entry, etype, bars = c, "市價進場", 3
-        cond = f"已回撤到 {zone}，最新 K 棒出現{'止跌' if long_ else '止漲'}訊號"
-        name = f"斐波那契回撤 {('0.618' if d_touch >= 0.618 else '0.5')}"
-    elif 0.236 <= d_now < 0.5:
-        zone = "等待回撤到 0.618"
-        entry, etype, bars = lv[0.618], "回踩限價", FIB_PENDING_BARS
-        cond = f"掛在 0.618（{_fmt_price(lv[0.618])}），沒回到就不進"
-        name = "斐波那契 0.618 掛單"
-        sl = (lv[0.786] - 0.25 * atr) if long_ else (lv[0.786] + 0.25 * atr)
-    else:
-        return {"skip": f"目前回撤 {d_now:.2f}，不在可進場位置" + ("" if rejection else "，也沒有止跌/止漲 K 棒")}
-
-    tp = setup["b"]  # 先看回到波段高/低點
-    if abs(tp - entry) / max(abs(entry - sl), 1e-12) < MIN_RR:
-        tp = ext1272  # 風報比不夠就改看 1.272 延伸
+    # ---- 預測走勢：用這個波段的平均速度估算需要幾根 K 線 ----
+    speed = max(abs(leg) / max(setup["b_bar"] - setup["a_bar"], 1), 0.3 * atr)  # 每根 K 線大約走多少
+    pull_speed = speed * 0.6  # 回撤通常比主升／主跌慢
+    bars_to_entry = 0 if entry_type == "市價進場" else max(1, round(abs(last_close - entry) / pull_speed))
+    bars_to_tp1 = max(2, round(abs(tp1 - entry) / speed))
+    bars_to_tp2 = max(2, round(abs(tp2 - tp1) / speed))
     return {
-        "entry": entry, "stop_loss": sl, "take_profit": tp, "entry_type": etype, "valid_bars": bars,
-        "cond": cond, "name": name, "zone": zone, "depth_now": d_now, "ext1272": ext1272, "ext1618": ext1618,
+        "entry": entry, "stop_loss": sl, "take_profit": tp1, "take_profit2": tp2,
+        "entry_type": entry_type,
+        "valid_bars": 2 if entry_type == "市價進場" else max(FIB_PENDING_BARS, bars_to_entry + 2),
+        "entry_r": entry_r, "sl_r": sl_r,
+        "cond": (
+            f"現價 {_fmt_price(last_close)} 剛好在 {entry_r:g}（{_fmt_price(at(entry_r))}）點位上，可直接現價{'做多' if long_ else '做空'}"
+            if entry_type == "市價進場"
+            else f"價格回到 {entry_r:g}（{_fmt_price(entry)}）掛{'多' if long_ else '空'}單，沒回到就不進"
+        ),
+        "name": f"斐波那契 {entry_r:g} " + ("現價" if entry_type == "市價進場" else "掛單"), "depth_now": d_now,
+        "ext1272": tp2, "ext1618": at(-0.618),
+        "bars": (bars_to_entry, bars_to_tp1, bars_to_tp2),
     }
 
 
@@ -1247,6 +1288,11 @@ def analyze_fib(
         print(f"[斐波那契] {symbol} {tf} 略過：{reason}")
         return out
     direction = setup["direction"]
+    swing_id = f"{setup['a']:.8g}>{setup['b']:.8g}"
+    if state.get("fib_swings", {}).get(f"{symbol}|{tf}") == swing_id:
+        out.append(tag + "同一個波段已經推播過，不重複推")
+        print(f"[斐波那契] {symbol} {tf} 同一波段 {swing_id} 已推過")
+        return out
 
     against = (direction == "long" and htf_trend == "down") or (direction == "short" and htf_trend == "up")
     not_aligned = (direction == "long" and htf_trend != "up") or (direction == "short" and htf_trend != "down")
@@ -1266,24 +1312,27 @@ def analyze_fib(
     atr = setup["atr"]
     ok, reason = _validate_trade_plan(
         direction, plan["entry"], plan["stop_loss"], plan["take_profit"], last_price, atr,
-        max_entry_atr=None if plan["entry_type"] == "市價進場" else 99,
+        max_entry_atr=99,  # 掛單價本來就會離現價有段距離，用有效時間控管
     )
-    if ok and plan["entry_type"] == "市價進場":
-        rsi = _to_float(df["rsi"].iloc[-1]) or 50
-        if (direction == "long" and rsi >= RSI_CHASE) or (direction == "short" and rsi <= 100 - RSI_CHASE):
-            ok, reason = False, f"RSI {rsi:.0f} 過於極端"
     if not ok:
         out.append(tag + f"⚠️ 點位校驗未通過（{html.escape(reason)}）")
         print(f"[點位校驗過濾] {symbol} {tf}: {reason}")
         return out
 
     fib_draw = {"levels": setup["levels"], "a_bar": setup["a_bar"], "b_bar": setup["b_bar"]}
+    b1, b2, b3 = plan["bars"]
+    projection = [
+        (b1, plan["entry"], "Entry"),
+        (b1 + b2, plan["take_profit"], "TP1"),
+        (b1 + b2 + b3, plan["take_profit2"], "TP2"),
+    ]
+    projection = [pt for pt in projection if pt[0] > 0]  # 現價進場時不用畫「回到入場」那段
     score, risk_lvl, summary = 7, "", "程式依斐波那契規則產生（未經 AI 複審）。"
     if FIB_USE_AI:
         with _render_lock:
             review_chart = render_chart_png(
                 df, symbol, tf, entry=plan["entry"], stop_loss=plan["stop_loss"], take_profit=plan["take_profit"],
-                fib=fib_draw, dpi=CHART_DPI_AI,
+                fib=fib_draw, dpi=CHART_DPI_AI, take_profit2=plan["take_profit2"], projection=projection,
             )
         rv = fib_ai_review(symbol, tf, df, review_chart, setup, plan, htf_trend)
         score = max(0, min(10, _to_int(rv.get("risk_score"), 0)))
@@ -1294,11 +1343,28 @@ def analyze_fib(
             return out
 
     lv = setup["levels"]
+    tf_min = TF_MINUTES_MAP.get(tf, 30)
+    base = (df["dt"].iloc[-1] + timedelta(minutes=tf_min)).to_pydatetime().astimezone(TZ_TW)
+    t_entry = base + timedelta(minutes=tf_min * b1)
+    t_tp1 = t_entry + timedelta(minutes=tf_min * b2)
+    t_tp2 = t_tp1 + timedelta(minutes=tf_min * b3)
+    move = "回撤" if direction == "long" else "反彈"
+    goal = "上攻" if direction == "long" else "下殺"
+    first_leg = (
+        f"現價在點位上直接進場" if b1 == 0
+        else f"先{move}到 <code>{_fmt_price(plan['entry'])}</code>（約 {b1} 根，{t_entry:%m-%d %H:%M} 前後）"
+    )
+    forecast = (
+        f"• <b>預測走勢</b>：{first_leg}"
+        f"→ {goal} TP1 <code>{_fmt_price(plan['take_profit'])}</code>（約 {t_tp1:%m-%d %H:%M}）"
+        f"→ TP2 <code>{_fmt_price(plan['take_profit2'])}</code>（約 {t_tp2:%m-%d %H:%M}）\n"
+        f"  <i>時間依此波段的平均速度估算，只是參考</i>\n"
+    )
     leg_txt = f"{'上漲' if direction == 'long' else '下跌'}波段 {_fmt_price(setup['a'])} → {_fmt_price(setup['b'])}"
     extra = (
         f"• <b>關鍵位</b>：0.5 <code>{_fmt_price(lv[0.5])}</code> ｜ 0.618 <code>{_fmt_price(lv[0.618])}</code> ｜ "
         f"0.786 <code>{_fmt_price(lv[0.786])}</code>\n"
-        f"• <b>延伸目標</b>：1.272 <code>{_fmt_price(plan['ext1272'])}</code> ｜ 1.618 <code>{_fmt_price(plan['ext1618'])}</code>\n"
+        + forecast
     )
     return _push_signal(
         state, out, symbol, tf, df,
@@ -1307,6 +1373,7 @@ def analyze_fib(
         cond=plan["cond"], summary=summary, pattern_name=plan["name"],
         setup_line=f"{html.escape(leg_txt)}（目前回撤 {plan['depth_now']:.2f}）",
         htf_trend=htf_trend, fib=fib_draw, setup_label="斐波那契", title_word="斐波那契訊號", extra_lines=extra,
+        tp2_p=plan["take_profit2"], projection=projection, swing_id=swing_id,
     )
 
 
