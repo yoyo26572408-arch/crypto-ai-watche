@@ -46,6 +46,17 @@ FIB_AT_LEVEL_ATR = float(os.getenv("FIB_AT_LEVEL_ATR", "0.3"))  # 現價離 0.61
 FIB_CONFIRM_MIN = int(os.getenv("FIB_CONFIRM_MIN", "1"))     # 到點位後至少要幾個反轉確認才叫你進場
 FIB_SL_ATR = float(os.getenv("FIB_SL_ATR", "0.5"))           # 止損放在結構高/低點外側幾倍 ATR
 FIB_INVALID_LEVEL = float(os.getenv("FIB_INVALID_LEVEL", "0.786"))  # 收盤超過這個回撤位＝構想失效
+# ---- 升級建議：風控 / 評分 / 出場 ----
+ACCOUNT_BALANCE = float(os.getenv("ACCOUNT_BALANCE", "0"))  # 帳戶資金（USDT），0＝不顯示倉位計算
+RISK_PCT = float(os.getenv("RISK_PCT", "1"))               # 單筆最多虧帳戶幾 %
+MMR = float(os.getenv("MMR", "0.005"))                      # 維持保證金率（估強平用）
+FEE_PCT = float(os.getenv("FEE_PCT", "0.05"))               # 單邊手續費 %（成績與回測扣除）
+TP1_CLOSE_PCT = float(os.getenv("TP1_CLOSE_PCT", "0.5"))    # 到 TP1 先平幾成，剩餘止損移到保本
+MIN_RULE_SCORE = float(os.getenv("MIN_RULE_SCORE", "6"))    # 規則評分門檻（0–10）
+LTF_CONFIRM = os.getenv("LTF_CONFIRM", "1") != "0"          # 用小週期 CHoCH 當進場確認
+LTF_MAP = {"15m": "5m", "30m": "5m", "1h": "15m", "2h": "15m", "4h": "1h", "1d": "4h"}
+HTF2_MAP = {"15m": "4h", "30m": "1d", "1h": "1d", "2h": "1w", "4h": "1w"}  # 再大一級（日線方向）
+_HTF2: dict[str, str] = {}  # 第一步算好的再大一級趨勢，分析時唯讀
 FIB_USE_AI = os.getenv("FIB_USE_AI", "1") != "0"              # 斐波那契訊號再給 AI 看圖複審打分
 FIB_LEVELS = (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0)
 # ---- 提高勝率用的過濾（都可用環境變數調整或關閉） ----
@@ -585,10 +596,11 @@ bias 規則：已確認方向填「偏多」或「偏空」；還在等突破填
 
 # -------------------- AI 第二關：定方向、時機、點位、評分 --------------------
 def get_htf_trend(
-    exchange: ccxt.Exchange, fallback_exchange: ccxt.Exchange | None, symbol: str, tf: str, cache: dict[str, str]
+    exchange: ccxt.Exchange, fallback_exchange: ccxt.Exchange | None, symbol: str, tf: str, cache: dict[str, str],
+    htf: str | None = None,
 ) -> str:
     """大週期趨勢：up / down / range（收盤與 EMA20 都在 EMA50 上方=up，都在下方=down，其餘=range）"""
-    htf = HTF_MAP.get(tf)
+    htf = htf or HTF_MAP.get(tf)
     if not htf:
         return "range"
     ck = f"{symbol}|{htf}"
@@ -800,59 +812,93 @@ NOTIFY_EVENTS = set(os.getenv("NOTIFY_EVENTS", "broken").split(","))  # 想多�
 MAX_TRACK_BARS = int(os.getenv("MAX_TRACK_BARS", "30"))  # 進場後最多追蹤幾根訊號週期 K 線
 
 
+def _step_trade(t: dict[str, Any], ts: int, high: float, low: float) -> list[tuple[str, str]]:
+    """
+    單根 K 線推進一筆交易（即時追蹤與回測共用）。同一根同時碰到兩個價位，一律採對你不利的判定。
+    事件：triggered / broken / cancel / expired / stop / tp1 / be / target
+    交易結束時會設定 t["done"]=True、t["outcome"]、t["r"]（以 R 計，未扣費）。
+    """
+    ev: list[tuple[str, str]] = []
+    long_ = t["direction"] == "long"
+    entry, sl0, tp1, tp2 = t["entry"], t["stop_loss"], t["take_profit"], t.get("take_profit2")
+    risk = abs(entry - sl0) or 1e-12
+    up = lambda px: high >= px
+    dn = lambda px: low <= px
+    hit_adverse = (lambda px: dn(px)) if long_ else (lambda px: up(px))
+    hit_favor = (lambda px: up(px)) if long_ else (lambda px: dn(px))
+
+    def finish(outcome: str, r: float) -> None:
+        t.update(done=True, outcome=outcome, r=r, closed_ms=ts)
+
+    if not t["triggered"]:
+        hit_entry = hit_favor(entry) if t["entry_type"] == "突破掛單" else hit_adverse(entry)
+        if hit_adverse(sl0) and t["entry_type"] in ("條件掛單", "突破掛單") and not (
+            t["entry_type"] == "突破掛單" and hit_entry
+        ):
+            ev.append(("broken", f"價格直接{'跌破' if long_ else '突破'}失效位 {_fmt_price(sl0)}，"
+                                 f"{'沒有出現反轉確認，' if t['entry_type'] == '條件掛單' else ''}這筆計畫取消。"))
+            finish("broken", 0.0)
+            return ev
+        if not hit_entry and hit_favor(tp1):
+            ev.append(("cancel", f"還沒成交就先到 {_fmt_price(tp1)}，計畫取消、重新分析。"))
+            finish("cancel", 0.0)
+            return ev
+        if hit_entry:
+            t.update(triggered=True, triggered_ms=ts)
+            ev.append(("triggered", f"價格到入場價 {_fmt_price(entry)}，已成交。"))
+            if hit_adverse(sl0):
+                ev.append(("stop", f"成交後同一根 K 線內就打到止損 {_fmt_price(sl0)}。"))
+                finish("loss", -1.0)
+            return ev
+        if ts >= t["expire_ms"]:
+            ev.append(("expired", f"到有效時間都沒碰到入場價 {_fmt_price(entry)}，計畫作廢。"))
+            finish("expired", 0.0)
+        return ev
+
+    r1 = abs(tp1 - entry) / risk
+    if not t.get("tp1_hit"):
+        if hit_adverse(sl0):
+            ev.append(("stop", f"打到止損 {_fmt_price(sl0)}" + ("（同根也碰到止盈，保守以止損計）" if hit_favor(tp1) else "") + "。"))
+            finish("loss", -1.0)
+        elif hit_favor(tp1):
+            if tp2 and 0 < TP1_CLOSE_PCT < 1:
+                t.update(tp1_hit=True, tp1_ms=ts, realized=TP1_CLOSE_PCT * r1)
+                ev.append(("tp1", f"到 TP1 {_fmt_price(tp1)}，平倉 {TP1_CLOSE_PCT:.0%}，剩餘止損移到保本 {_fmt_price(entry)}。"))
+            else:
+                ev.append(("target", f"達到止盈 {_fmt_price(tp1)}。"))
+                t["tp1_ms"] = ts
+                finish("win", r1)
+        return ev
+    # TP1 之後：止損在保本
+    r2 = abs(tp2 - entry) / risk
+    if hit_adverse(entry):
+        ev.append(("be", f"剩餘倉位回到保本 {_fmt_price(entry)} 出場。"))
+        finish("win_partial", t["realized"])
+    elif hit_favor(tp2):
+        ev.append(("target", f"達到 TP2 {_fmt_price(tp2)}，全部出場。"))
+        finish("win", t["realized"] + (1 - TP1_CLOSE_PCT) * r2)
+    return ev
+
+
 def _evaluate_signal(sig: dict[str, Any], candles: list[list[float]], now_ms: int) -> list[tuple[str, str]]:
-    """
-    依序走過訊號之後的小週期 K 線，回傳發生的事件 [(事件, 說明)]，並更新 sig 的狀態。
-    事件：triggered（掛單觸發）、broken（進場前就破壞）、expired（逾時沒觸發）、
-          stop（打到止損）、target（達到止盈）、timeout（追蹤太久，靜默結束）
-    同一根 K 線同時碰到兩個價位時，一律用對你比較不利的那個判定。
-    """
+    """依序走過訊號之後的小週期 K 線，回傳事件，並更新 sig 的狀態"""
     events: list[tuple[str, str]] = []
-    long_ = sig["direction"] == "long"
-    entry, sl, tp = sig["entry"], sig["stop_loss"], sig["take_profit"]
     tf_ms = TF_MINUTES_MAP.get(sig["tf"], 30) * 60_000
+    sig.setdefault("expire_ms", now_ms)
     for ts, _o, high, low, _c, *_ in candles:
-        if ts < sig["signal_close_ms"] or ts < sig.get("triggered_ms", 0):
+        if ts < sig["signal_close_ms"] or ts <= sig.get("last_ms", -1):
             continue
-        hit_sl = low <= sl if long_ else high >= sl
-        hit_tp = high >= tp if long_ else low <= tp
-        if not sig["triggered"]:
-            if sig["entry_type"] == "突破掛單":
-                hit_entry = high >= entry if long_ else low <= entry
-            else:  # 回踩限價
-                hit_entry = low <= entry if long_ else high >= entry
-            if hit_sl and sig["entry_type"] == "條件掛單":
-                events.append(("broken", f"價格直接穿過入場價 {_fmt_price(entry)}，打到失效位 {_fmt_price(sl)}，"
-                                         f"沒有出現反轉確認，這筆條件掛單取消。"))
-                return events
-            if hit_sl and not (sig["entry_type"] == "回踩限價" and hit_entry):
-                events.append(("broken", f"還沒到入場價 {_fmt_price(entry)}，價格就{'跌破' if long_ else '突破'}"
-                                         f"型態失效位 {_fmt_price(sl)}，型態已被破壞，這筆計畫取消。"))
-                return events
-            if hit_entry:
-                sig["triggered"] = True
-                sig["triggered_ms"] = ts
-                events.append(("triggered", f"價格已到入場價 {_fmt_price(entry)}，{sig['entry_type']}已觸發，"
-                                            f"止損 {_fmt_price(sl)}／止盈 {_fmt_price(tp)}。"))
-                if hit_sl:  # 同一根就碰到止損
-                    events.append(("stop", f"觸發後同一根 K 線內就打到止損 {_fmt_price(sl)}。"))
-                    return events
-                continue
-            if ts >= sig["expire_ms"]:
-                events.append(("expired", f"到有效時間都沒有碰到入場價 {_fmt_price(entry)}，這筆計畫作廢。"))
-                return events
-            continue
-        if hit_sl:
-            events.append(("stop", f"已打到止損 {_fmt_price(sl)}" + ("（同一根 K 線也碰到止盈，保守以止損計）" if hit_tp else "") + "。"))
-            return events
-        if hit_tp:
-            events.append(("target", f"已達到止盈 {_fmt_price(tp)}。"))
+        sig["last_ms"] = ts
+        events += _step_trade(sig, ts, high, low)
+        if sig.get("done"):
             return events
     start = sig.get("triggered_ms") or sig["signal_close_ms"]
     if sig["triggered"] and now_ms - start > MAX_TRACK_BARS * tf_ms:
         events.append(("timeout", "追蹤時間到，未碰到止損或止盈，停止追蹤。"))
+        sig.update(done=True, outcome="timeout", r=sig.get("realized", 0.0))
     elif not sig["triggered"] and now_ms >= sig["expire_ms"]:
-        events.append(("expired", f"到有效時間都沒有碰到入場價 {_fmt_price(entry)}，這筆計畫作廢。"))
+        events.append(("expired", f"到有效時間都沒碰到入場價 {_fmt_price(sig['entry'])}，計畫作廢。"))
+        sig.update(done=True, outcome="expired", r=0.0)
     return events
 
 
@@ -863,8 +909,8 @@ def monitor_active_signals(
     if not active:
         return
     now_ms = int(time.time() * 1000)
-    icons = {"triggered": "🔔 掛單已觸發", "broken": "⚠️ 型態破壞", "expired": "⌛ 計畫作廢",
-             "stop": "❌ 打到止損", "target": "✅ 達到止盈"}
+    icons = {"triggered": "🔔 已成交", "broken": "⚠️ 型態破壞", "expired": "⌛ 計畫作廢", "cancel": "🚫 計畫取消",
+             "stop": "❌ 打到止損", "target": "✅ 達到止盈", "tp1": "🎯 到 TP1", "be": "🟰 保本出場"}
     for sid in list(active):
         sig = active[sid]
         mtf = MONITOR_TF.get(sig["tf"], "5m")
@@ -882,7 +928,7 @@ def monitor_active_signals(
         events = _evaluate_signal(sig, candles, now_ms)
         last_px = candles[-1][4] if candles else None
         dir_txt = "做多" if sig["direction"] == "long" else "做空"
-        done = any(ev != "triggered" for ev, _ in events)
+        done = bool(sig.get("done"))
         # 只通知「型態破壞」；觸發、作廢、止損、止盈只在背景處理（解除冷卻），不發 Telegram
         shown = [(ev, d) for ev, d in events if ev in NOTIFY_EVENTS]
         for ev, detail in events:
@@ -900,55 +946,85 @@ def monitor_active_signals(
                 f"{html.escape(str(sig.get('pattern') or ''))} {dir_txt}：{''.join(d for _, d in shown)}{extra}{now_txt}"
             )
             send_telegram_text(text, reply_to=sig.get("msg_id"))
-        if done and sig.get("conditional"):
-            active.pop(sid, None)  # 條件掛單沒確認就結束：不算成績，也不通知
-            continue
         if done:
-            outcome = {"target": "win", "stop": "loss"}.get(events[-1][0], events[-1][0]) if events else "timeout"
+            tf_ms = TF_MINUTES_MAP.get(sig["tf"], 30) * 60_000
+            fee_r = 2 * FEE_PCT / 100 * sig["entry"] / (abs(sig["entry"] - sig["stop_loss"]) or 1e-12)
+            filled = bool(sig.get("triggered"))
             state.setdefault("results", []).append({
                 "symbol": sig["symbol"], "tf": sig["tf"], "pattern": sig.get("pattern"), "direction": sig["direction"],
                 "entry_type": sig["entry_type"], "score": sig.get("score"), "rr": sig.get("rr"), "htf": sig.get("htf"),
-                "outcome": outcome, "closed_at": int(time.time()),
+                "conditional": bool(sig.get("conditional")), "filled": filled,
+                "outcome": sig.get("outcome", "timeout"),
+                "r": round(sig.get("r", 0.0) - (fee_r if filled else 0.0), 3),
+                "bars_to_tp1": round((sig["tp1_ms"] - sig["triggered_ms"]) / tf_ms) if sig.get("tp1_ms") and sig.get("triggered_ms") else None,
+                "closed_at": int(time.time()),
             })
-            state["results"] = state["results"][-500:]
+            state["results"] = state["results"][-800:]
             active.pop(sid, None)
             rec = state["sent"].get(sig["sent_key"])
             if isinstance(rec, dict) and abs(float(rec.get("ts", 0)) - sig["sent_ts"]) < 1:
-                state["sent"].pop(sig["sent_key"], None)  # 訊號結束就解除冷卻，可以重新找新型態
+                state["sent"].pop(sig["sent_key"], None)  # 訊號結束就解除冷卻
     save_state(state)
 
 
+def perf_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """成績統計（R 為單筆初始風險）：成交率、勝率（到 TP1）、平均 R、期望值、獲利因子、最大回撤、最長連虧"""
+    filled = [r for r in rows if r.get("filled", r.get("outcome") in ("win", "loss", "win_partial"))]
+    rs = [float(r.get("r", 1.0 if r["outcome"] == "win" else -1.0 if r["outcome"] == "loss" else 0.0)) for r in filled]
+    wins = sum(r["outcome"] in ("win", "win_partial") for r in filled)
+    gains, losses = sum(x for x in rs if x > 0), -sum(x for x in rs if x < 0)
+    eq = peak = dd = 0.0
+    streak = max_streak = 0
+    for x in rs:
+        eq += x
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+        streak = streak + 1 if x < 0 else 0
+        max_streak = max(max_streak, streak)
+    return {
+        "n": len(rows), "filled": len(filled), "fill_rate": len(filled) / len(rows) if rows else 0,
+        "win_rate": wins / len(filled) if filled else 0, "exp": sum(rs) / len(rs) if rs else 0,
+        "pf": gains / losses if losses else float("inf") if gains else 0, "max_dd": dd, "max_streak": max_streak,
+        "total": sum(rs),
+    }
+
+
+def _perf_line(name: str, rows: list[dict[str, Any]]) -> str:
+    p_ = perf_summary(rows)
+    if not p_["filled"]:
+        return f"• {html.escape(name)}：{p_['n']} 筆，尚無成交"
+    pf = "∞" if p_["pf"] == float("inf") else f"{p_['pf']:.2f}"
+    return (f"• {html.escape(name)}：成交 {p_['filled']}/{p_['n']}，勝率 <b>{p_['win_rate']:.0%}</b>，"
+            f"期望值 <b>{p_['exp']:+.2f}R</b>，獲利因子 {pf}，最大回撤 {p_['max_dd']:.1f}R，最長連虧 {p_['max_streak']}")
+
+
 def build_stats_text(state: dict[str, Any]) -> str:
-    """/stats：統計實際結果。勝率只算有進場的單（止盈 vs 止損）"""
+    """/stats：實際成績。確認進場的單是正式成績；條件掛單（＝直接掛 0.618）當對照組"""
     res = state.get("results", [])
     if not res:
         return "📊 <b>訊號成績</b>\n目前還沒有結束的訊號，累積一段時間後再查。"
-
-    def _line(name: str, rows: list[dict[str, Any]]) -> str:
-        w_ = sum(r["outcome"] == "win" for r in rows)
-        l_ = sum(r["outcome"] == "loss" for r in rows)
-        other = len(rows) - w_ - l_
-        wr = f"{w_ / (w_ + l_) * 100:.0f}%" if w_ + l_ else "—"
-        rr_vals = [r["rr"] for r in rows if r["outcome"] == "win" and r.get("rr")]
-        exp = ""
-        if w_ + l_ and rr_vals:
-            avg_rr = sum(rr_vals) / len(rr_vals)
-            exp = f"，每筆期望值約 {(w_ * avg_rr - l_) / (w_ + l_):+.2f}R"
-        return f"• {html.escape(name)}：勝率 <b>{wr}</b>（{w_} 勝 {l_} 敗，另有 {other} 筆沒進場／作廢）{exp}"
-
-    lines = [_line("全部", res)]
-    for tf in dict.fromkeys(r["tf"] for r in res):
-        lines.append(_line(tf, [r for r in res if r["tf"] == tf]))
-    for lo, hi, name in ((8, 10, "評分 8–10"), (0, 7, "評分 7 以下")):
-        rows = [r for r in res if r.get("score") is not None and lo <= r["score"] <= hi]
+    main = [r for r in res if not r.get("conditional")]
+    base = [r for r in res if r.get("conditional")]
+    lines = [_perf_line("確認進場（正式）", main)]
+    if base:
+        lines.append(_perf_line("對照：直接掛單", base))
+    for tf in dict.fromkeys(r["tf"] for r in main):
+        lines.append(_perf_line(tf, [r for r in main if r["tf"] == tf]))
+    for lo, hi, name in ((8, 10, "評分 8–10"), (6, 7.99, "評分 6–8"), (0, 5.99, "評分 6 以下")):
+        rows = [r for r in main if r.get("score") is not None and lo <= float(r["score"]) <= hi]
         if rows:
-            lines.append(_line(name, rows))
-    pats: dict[str, list[dict[str, Any]]] = {}
-    for r in res:
-        pats.setdefault(str(r.get("pattern") or "其他"), []).append(r)
-    for name, rows in sorted(pats.items(), key=lambda kv: -len(kv[1]))[:5]:
-        lines.append(_line(name, rows))
-    return "📊 <b>訊號成績（最近 {} 筆）</b>\n".format(len(res)) + "\n".join(lines) + "\n<i>樣本少於 30 筆時，勝率參考價值有限。</i>"
+            lines.append(_perf_line(name, rows))
+    for sym in dict.fromkeys(r["symbol"] for r in main):
+        lines.append(_perf_line(sym.split("/")[0], [r for r in main if r["symbol"] == sym]))
+    be = ""
+    p_ = perf_summary(main)
+    rr = [float(r["rr"]) for r in main if r.get("rr")]
+    if rr:
+        b = sum(rr) / len(rr)
+        be = f"\n平均計畫盈虧比 1:{b:.1f}，損益兩平勝率約 {1 / (1 + b):.0%}（目前 {p_['win_rate']:.0%}）"
+    return ("📊 <b>訊號成績（最近 {} 筆）</b>\n".format(len(res)) + "\n".join(lines) + be
+            + "\n<i>R＝單筆初始風險，已扣手續費。樣本少於 30 筆時參考價值有限。</i>")
+
 
 # -------------------- 錯誤處理 --------------------
 ERROR_ALERT_AFTER = int(os.getenv("ERROR_ALERT_AFTER", "2"))  # 同一組連續失敗幾次才發 Telegram 通知
@@ -989,6 +1065,7 @@ def _push_signal(
     setup_label: str = "型態", title_word: str = "AI 型態警報", extra_lines: str = "",
     tp2_p: float | None = None, projection: list[tuple[float, float, str]] | None = None, swing_id: str = "",
     stage: str = "entered", reply_to: int | None = None,
+    score_label: str = "AI 評分", score_value: float | None = None,
 ) -> list[str]:
     """畫標記圖 → 推 Telegram → 記錄冷卻與追蹤（型態版、斐波那契版共用）"""
     key = f"{symbol}|{tf}"
@@ -1020,7 +1097,8 @@ def _push_signal(
         + f"• <b>方向</b>：{dir_label}\n"
         + f"• <b>{setup_label}</b>：{setup_line}\n"
         + f"• <b>大週期 {HTF_MAP.get(tf, '')}</b>：{HTF_TEXT.get(htf_trend, '')}\n"
-        + f"• <b>AI 評分</b>：{risk_score}/10" + (f"（{html.escape(risk_lvl)}）" if risk_lvl else "") + "\n"
+        + f"• <b>{score_label}</b>：{score_value if score_value is not None else risk_score}/10"
+        + (f"（{html.escape(risk_lvl)}）" if risk_lvl else "") + "\n"
         + f"• <b>現價</b>：{_fmt_price(last_price)}（K 棒收盤 {close_dt:%m-%d %H:%M}）\n"
         + f"• <b>進場方式</b>：{entry_type}"
         + (f"｜{cond_safe}" if cond_safe else "") + "\n"
@@ -1029,7 +1107,7 @@ def _push_signal(
            if tp2_p else f"<b>止盈</b> <code>{_fmt_price(tp_p)}</code>（R:R 1:{rr:.1f}）\n")
         + extra_lines
         + f"• <b>有效至</b>：{expire_dt:%m-%d %H:%M}（{valid_bars} 根 {tf} K 線內，過了就作廢）\n"
-        + f"• <b>建議倍率</b>：<code>{lev}x</code>（止損距離 {sl_dist_pct:.2f}%，打損約虧保證金 {margin_loss_pct:.0f}%）"
+        + f"• <b>建議倍率上限</b>：<code>{lev}x</code>（止損距離 {sl_dist_pct:.2f}%）"
     )
     analysis = f"• <b>AI 分析</b>：{summary_safe}\n<i>以上為 AI 判讀，不是投資建議，請自行控管風險。</i>"
     with _send_lock:
@@ -1059,7 +1137,10 @@ def _push_signal(
             "signal_close_ms": int((df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).timestamp() * 1000),
             "expire_ms": int(expire_dt.timestamp() * 1000),
             "triggered": entry_type == "市價進場", "msg_id": msg_id, "sent_key": key, "sent_ts": now_ts,
-            "score": risk_score, "rr": round(rr, 2), "htf": htf_trend,
+            **({"triggered_ms": int((df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).timestamp() * 1000)}
+               if entry_type == "市價進場" else {}),
+            "score": score_value if score_value is not None else risk_score, "rr": round(rr, 2), "htf": htf_trend,
+            "take_profit2": tp2_p,
             "conditional": entry_type == "條件掛單",  # 條件掛單不算進勝率統計
         }
         save_state(state)
@@ -1245,7 +1326,7 @@ def _between(x: float, a: float, b: float) -> bool:
     return min(x, b) <= a <= max(x, b)
 
 
-def plan_fib_trade(setup: dict[str, Any], df: pd.DataFrame) -> dict[str, Any] | None:
+def plan_fib_trade(setup: dict[str, Any], df: pd.DataFrame, ltf_check: Any = None) -> dict[str, Any] | None:
     """
     進場：
       - 剛好在 0.618／0.786（或 0.382／0.5 且和均線重疊）＋出現反轉確認 → 現價進場
@@ -1281,6 +1362,8 @@ def plan_fib_trade(setup: dict[str, Any], df: pd.DataFrame) -> dict[str, Any] | 
         at_level = r
         break
     confirms = check_reversal(seg, long_, setup["a_bar"], setup["b_bar"]) if at_level is not None else []
+    if at_level is not None and ltf_check is not None and ltf_check():
+        confirms.append(f"小週期 CHoCH 轉{'多' if long_ else '空'}")
     need = FIB_CONFIRM_MIN + (1 if at_level in (0.5, 0.382) else 0)
 
     if at_level is not None and len(confirms) >= need:
@@ -1355,7 +1438,8 @@ def fib_ai_review(
 risk_score 1～10 整數（代表信心，不是勝率）；任何一項明顯不合格請給 5 以下。
 
 只回傳純 JSON：
-{{"risk_score": 整數, "risk_level": "低風險" 或 "中風險" 或 "高風險", "summary": "用 2 句繁體中文說明理由與操作重點"}}"""
+{{"risk_score": 整數, "risk_level": "低風險" 或 "中風險" 或 "高風險", "summary": "用 2 句繁體中文說明理由與操作重點",
+  "counter_risk": "一句話：這筆單最可能失敗的原因（反向風險）"}}"""
     return _call_gemini([
         {"text": prompt},
         {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(chart).decode("utf-8")}},
@@ -1364,6 +1448,132 @@ risk_score 1～10 整數（代表信心，不是勝率）；任何一項明顯�
 
 def timeframe_label(tf: str) -> str:
     return f"{tf} 週期"
+
+
+# ==================== 規則評分 / OB・FVG / 小週期確認 / 倉位 ====================
+SCORE_WEIGHTS = {"大週期趨勢": 20, "市場結構": 20, "斐波那契位置": 15, "OB/FVG 共振": 15, "成交量": 10, "盈虧比": 10, "波動率": 10}
+
+
+def find_ob_fvg(seg: pd.DataFrame, setup: dict[str, Any], price: float, tol: float) -> list[str]:
+    """在主波段內找和進場價重疊的 FVG（公允價值缺口）與 OB（訂單塊）"""
+    long_ = setup["direction"] == "long"
+    a_bar, b_bar = setup["a_bar"], setup["b_bar"]
+    atr = setup["atr"]
+    lo_z, hi_z = price - tol, price + tol
+    found: list[str] = []
+    H, L, O, C = (seg[x].to_numpy(float) for x in ("high", "low", "open", "close"))
+    for i in range(max(a_bar + 1, 1), min(b_bar, len(seg) - 1)):
+        if long_ and H[i - 1] < L[i + 1]:
+            z = (H[i - 1], L[i + 1])
+        elif not long_ and L[i - 1] > H[i + 1]:
+            z = (H[i + 1], L[i - 1])
+        else:
+            continue
+        if z[0] <= hi_z and z[1] >= lo_z:
+            found.append(f"FVG {_fmt_price(z[0])}–{_fmt_price(z[1])}")
+            break
+    for j in range(max(a_bar - 3, 0), min(b_bar, len(seg) - 1)):
+        strong = abs(C[j + 1] - O[j + 1]) >= 1.2 * atr
+        if long_ and C[j] < O[j] and C[j + 1] > O[j + 1] and strong:
+            z = (L[j], H[j])
+        elif not long_ and C[j] > O[j] and C[j + 1] < O[j + 1] and strong:
+            z = (L[j], H[j])
+        else:
+            continue
+        if z[0] <= hi_z and z[1] >= lo_z:
+            found.append(f"OB {_fmt_price(z[0])}–{_fmt_price(z[1])}")
+            break
+    return found
+
+
+def ltf_choch(symbol: str, tf: str, long_: bool) -> bool:
+    """小週期 CHoCH：小週期最近的擺動低（做空）/高（做多）被收盤突破＝結構轉向"""
+    ltf = LTF_MAP.get(tf)
+    if not ltf:
+        return False
+    try:
+        ex = getattr(ccxt, EXCHANGE_ID)({"enableRateLimit": True})  # 每個執行緒自己開，避免共用
+        d = _ohlcv_to_df(ex.fetch_ohlcv(symbol, timeframe=ltf, limit=60), ltf)
+    except Exception as exc:
+        print(f"[小週期] {symbol} {ltf} 取得失敗: {_redact(str(exc))[:80]}")
+        return False
+    if len(d) < 15:
+        return False
+    H, L, C = d["high"].to_numpy(float), d["low"].to_numpy(float), float(d["close"].iloc[-1])
+    ext = int(np.argmax(H[-40:]) if not long_ else np.argmin(L[-40:])) + len(d) - min(40, len(d))
+    piv = None
+    for i in range(ext + 2, len(d) - 2):  # 極端價之後形成的擺動點（左右各 2 根）
+        if not long_ and L[i] == L[i - 2:i + 3].min():
+            piv = L[i]
+        if long_ and H[i] == H[i - 2:i + 3].max():
+            piv = H[i]
+    if piv is None:
+        return False
+    return C < piv if not long_ else C > piv
+
+
+def score_fib(
+    setup: dict[str, Any], plan: dict[str, Any], seg: pd.DataFrame, htf: str, htf2: str | None
+) -> tuple[float, list[tuple[str, int, int]], list[str]]:
+    """透明的規則評分（0–10），回傳 (分數, 明細[(項目, 得分, 滿分)], OB/FVG 標籤)"""
+    long_ = setup["direction"] == "long"
+    want = "up" if long_ else "down"
+    pts: dict[str, int] = {}
+    t1 = 1 if htf == want else 0.5 if htf == "range" else 0
+    t2 = (1 if htf2 == want else 0.5 if htf2 in ("range", None) else 0)
+    pts["大週期趨勢"] = round(20 * (0.6 * t1 + 0.4 * t2))
+    conf = plan.get("confirms") or []
+    pts["市場結構"] = 20 if any("CHoCH" in c for c in conf) else 12 if any("小結構" in c for c in conf) else 8 if conf else 0
+    pts["斐波那契位置"] = {0.618: 15, 0.786: 12, 0.5: 10, 0.382: 6}.get(plan["entry_r"], 5)
+    level_px = setup["b"] - plan["entry_r"] * (setup["b"] - setup["a"])
+    obf = find_ob_fvg(seg, setup, level_px, FIB_AT_LEVEL_ATR * setup["atr"] * 2)
+    pts["OB/FVG 共振"] = 15 if len(obf) >= 2 else 10 if obf else 0
+    impulse_vol = float(seg["volume"].iloc[setup["a_bar"]:setup["b_bar"] + 1].mean())
+    pull_vol = float(seg["volume"].iloc[setup["b_bar"] + 1:].mean())
+    vol_last, vol_ma = float(seg["volume"].iloc[-1]), _to_float(seg["vol_ma20"].iloc[-1]) or 0
+    pts["成交量"] = (5 if pull_vol < 0.8 * impulse_vol else 0) + (5 if vol_ma and vol_last > vol_ma else 0)
+    rr = abs(plan["take_profit"] - plan["entry"]) / (abs(plan["entry"] - plan["stop_loss"]) or 1e-12)
+    pts["盈虧比"] = 10 if rr >= 3 else 7 if rr >= 2 else 4 if rr >= 1.5 else 0
+    atr_series = seg["atr"].dropna()
+    ratio = float(atr_series.iloc[-1] / atr_series.median()) if len(atr_series) else 1
+    pts["波動率"] = 10 if 0.7 <= ratio <= 1.5 else 0 if ratio > 2.5 else 5
+    detail = [(k, pts[k], SCORE_WEIGHTS[k]) for k in SCORE_WEIGHTS]
+    return round(sum(pts.values()) / 10, 1), detail, obf
+
+
+def position_lines(entry: float, sl: float, tp1: float, tp2: float | None, lev: int) -> str:
+    """倉位：下單數量 = 帳戶資金 × 單筆風險 ÷ |進場 − 止損|；附保證金與強平粗估"""
+    if ACCOUNT_BALANCE <= 0:
+        return ""
+    risk_usd = ACCOUNT_BALANCE * RISK_PCT / 100
+    qty = risk_usd / abs(entry - sl)
+    notional = qty * entry
+    margin = notional / max(lev, 1)
+    part = TP1_CLOSE_PCT if tp2 else 1.0
+    tp1_profit = qty * part * abs(tp1 - entry)
+    liq_dist = 1 / max(lev, 1) - MMR
+    sl_dist = abs(entry - sl) / entry
+    warn = ""
+    if sl_dist >= liq_dist:
+        warn = "\n  ⚠️ 止損在估計強平價之後，請降低槓桿"
+    elif margin > ACCOUNT_BALANCE:
+        warn = "\n  ⚠️ 需要的保證金超過帳戶資金，請降低倉位"
+    return (
+        f"• <b>倉位</b>（帳戶 {ACCOUNT_BALANCE:,.0f}U、風險 {RISK_PCT:g}%）：數量 <code>{qty:.4f}</code>，"
+        f"名目 {notional:,.0f}U，保證金 {margin:,.0f}U（{lev}x），打損約 -{risk_usd:,.1f}U，"
+        f"TP1 約 +{tp1_profit:,.1f}U{warn}\n"
+    )
+
+
+def history_bars_hint(state: dict[str, Any], tf: str) -> str:
+    """有足夠歷史樣本時，用區間呈現到 TP1 大約要幾根；沒有就不給時間"""
+    xs = sorted(r["bars_to_tp1"] for r in state.get("results", [])
+                if r.get("tf") == tf and r.get("bars_to_tp1") is not None)
+    if len(xs) < 10:
+        return ""
+    q = lambda f: xs[min(len(xs) - 1, int(f * len(xs)))]
+    return f"• <b>歷史參考</b>：過去 {len(xs)} 筆 {tf} 訊號，成交後到 TP1 約 {q(0.25)}–{q(0.75)} 根（中位數 {q(0.5)}）\n"
+
 
 
 def analyze_fib(
@@ -1398,7 +1608,9 @@ def analyze_fib(
         print(f"[大週期過濾] {symbol} {tf} {direction} vs {htf_trend}")
         return out
 
-    plan = plan_fib_trade(setup, df)
+    plan = plan_fib_trade(
+        setup, df, ltf_check=(lambda: ltf_choch(symbol, tf, direction == "long")) if LTF_CONFIRM else None
+    )
     if plan and "skip" not in plan and same_swing and plan["entry_type"] != "市價進場":
         out.append(tag + "條件掛單已推過，等到價確認")
         return out
@@ -1419,6 +1631,15 @@ def analyze_fib(
         print(f"[點位校驗過濾] {symbol} {tf}: {reason}")
         return out
 
+    # ---- 透明規則評分 ----
+    htf2 = _HTF2.get(f"{symbol}|{tf}")
+    rule_score, detail, obf = score_fib(setup, plan, setup["seg"], htf_trend, htf2)
+    is_entry = plan["entry_type"] == "市價進場"
+    if is_entry and rule_score < MIN_RULE_SCORE:
+        out.append(tag + f"🟡 {html.escape(plan['name'])} 但規則評分 {rule_score}/10（未達 {MIN_RULE_SCORE}）")
+        print(f"[規則評分過濾] {symbol} {tf} {rule_score}")
+        return out
+
     fib_draw = {"levels": setup["levels"], "a_bar": setup["a_bar"], "b_bar": setup["b_bar"]}
     b1, b2, b3 = plan["bars"]
     projection = [
@@ -1426,8 +1647,8 @@ def analyze_fib(
         (b1 + b2, plan["take_profit"], "TP1"),
         (b1 + b2 + b3, plan["take_profit2"], "TP2"),
     ]
-    projection = [pt for pt in projection if pt[0] > 0]  # 現價進場時不用畫「回到入場」那段
-    score, risk_lvl, summary = 7, "", "程式依斐波那契規則產生（未經 AI 複審）。"
+    projection = [pt for pt in projection if pt[0] > 0]  # 示意路徑（不代表時間）
+    ai_score, risk_lvl, summary, counter = None, "", "程式依斐波那契規則產生（未經 AI 複審）。", ""
     if FIB_USE_AI:
         with _render_lock:
             review_chart = render_chart_png(
@@ -1435,51 +1656,165 @@ def analyze_fib(
                 fib=fib_draw, dpi=CHART_DPI_AI, take_profit2=plan["take_profit2"], projection=projection,
             )
         rv = fib_ai_review(symbol, tf, df, review_chart, setup, plan, htf_trend)
-        score = max(0, min(10, _to_int(rv.get("risk_score"), 0)))
+        ai_score = max(0, min(10, _to_int(rv.get("risk_score"), 0)))
         risk_lvl, summary = str(rv.get("risk_level") or ""), str(rv.get("summary") or "")
-        if score < MIN_AI_CONFIDENCE:
-            out.append(tag + f"🟡 {html.escape(plan['name'])} 但 AI 評分 {score}/10（未達 {MIN_AI_CONFIDENCE}）")
-            print(f"[AI 複審過濾] {symbol} {tf} {plan['name']} 評分 {score}/10")
+        counter = str(rv.get("counter_risk") or "")
+        if ai_score < MIN_AI_CONFIDENCE:
+            out.append(tag + f"🟡 {html.escape(plan['name'])} 但 AI 評分 {ai_score}/10（未達 {MIN_AI_CONFIDENCE}）")
+            print(f"[AI 複審過濾] {symbol} {tf} {plan['name']} 評分 {ai_score}/10")
             return out
 
     lv = setup["levels"]
-    tf_min = TF_MINUTES_MAP.get(tf, 30)
-    base = (df["dt"].iloc[-1] + timedelta(minutes=tf_min)).to_pydatetime().astimezone(TZ_TW)
-    t_entry = base + timedelta(minutes=tf_min * b1)
-    t_tp1 = t_entry + timedelta(minutes=tf_min * b2)
-    t_tp2 = t_tp1 + timedelta(minutes=tf_min * b3)
-    move = "回撤" if direction == "long" else "反彈"
-    goal = "上攻" if direction == "long" else "下殺"
-    first_leg = (
-        f"已在點位並出現確認，直接進場" if b1 == 0
-        else f"先{move}到 <code>{_fmt_price(plan['entry'])}</code>（約 {b1} 根，{t_entry:%m-%d %H:%M} 前後）"
+    long_ = direction == "long"
+    detail_txt = "、".join(f"{k} {g}/{m}" for k, g, m in detail)
+    tp_mgmt = (
+        f"• <b>出場管理</b>：到 TP1 平 {TP1_CLOSE_PCT:.0%}，剩餘止損移到保本 <code>{_fmt_price(plan['entry'])}</code>，TP2 平剩餘\n"
+        if 0 < TP1_CLOSE_PCT < 1 else ""
     )
-    forecast = (
-        f"• <b>預測走勢</b>：{first_leg}"
-        f"→ {goal} TP1 <code>{_fmt_price(plan['take_profit'])}</code>（約 {t_tp1:%m-%d %H:%M}）"
-        f"→ TP2 <code>{_fmt_price(plan['take_profit2'])}</code>（約 {t_tp2:%m-%d %H:%M}）\n"
-        f"  <i>時間依此波段的平均速度估算，只是參考</i>\n"
+    lev = _suggest_leverage(plan["entry"], plan["stop_loss"])[0]
+    move = "回撤" if long_ else "反彈"
+    scen = (
+        f"• <b>情境</b>：\n"
+        f"  ① {move}到 {_fmt_price(plan['entry'])} 後{'轉強' if long_ else '轉弱'} → "
+        + ("已確認，照計畫執行\n" if is_entry else "進入確認流程，確認了才進\n")
+        + f"  ② 沒{move}就{'突破前高' if long_ else '跌破前低'} {_fmt_price(plan['take_profit'])} → 取消原計畫、重新分析\n"
+        f"  ③ 收盤{'跌破' if long_ else '突破'} {FIB_INVALID_LEVEL:g}（{_fmt_price(lv[FIB_INVALID_LEVEL]) if FIB_INVALID_LEVEL in lv else ''}）→ "
+        f"{'多' if long_ else '空'}頭結構失效\n"
     )
-    if plan["confirms"]:
-        forecast += f"• <b>反轉確認</b>：{'、'.join(plan['confirms'])}\n"
-    forecast += f"• <b>情境</b>：{plan['scenarios']}\n"
-    leg_txt = f"{'上漲' if direction == 'long' else '下跌'}波段 {_fmt_price(setup['a'])} → {_fmt_price(setup['b'])}"
     extra = (
         f"• <b>關鍵位</b>：0.5 <code>{_fmt_price(lv[0.5])}</code> ｜ 0.618 <code>{_fmt_price(lv[0.618])}</code> ｜ "
         f"0.786 <code>{_fmt_price(lv[0.786])}</code>\n"
-        + forecast
+        + (f"• <b>反轉確認</b>：{'、'.join(plan['confirms'])}\n" if plan["confirms"] else "")
+        + (f"• <b>OB/FVG</b>：{'、'.join(obf)}\n" if obf else "")
+        + f"• <b>規則評分明細</b>：{detail_txt}" + ("（條件掛單：結構分要等確認後才有）" if not is_entry else "") + "\n"
+        + (f"• <b>AI 評分</b>：{ai_score}/10（{html.escape(risk_lvl)}）\n" if ai_score is not None else "")
+        + (f"• <b>反向風險</b>：{html.escape(counter[:150])}\n" if counter else "")
+        + tp_mgmt
+        + position_lines(plan["entry"], plan["stop_loss"], plan["take_profit"], plan["take_profit2"], lev)
+        + scen
+        + history_bars_hint(state, tf)
     )
+    leg_txt = f"{'上漲' if long_ else '下跌'}波段 {_fmt_price(setup['a'])} → {_fmt_price(setup['b'])}"
     return _push_signal(
         state, out, symbol, tf, df,
         direction=direction, entry_type=plan["entry_type"], entry_p=plan["entry"], sl_p=plan["stop_loss"],
-        tp_p=plan["take_profit"], valid_bars=plan["valid_bars"], risk_score=score, risk_lvl=risk_lvl,
+        tp_p=plan["take_profit"], valid_bars=plan["valid_bars"], risk_score=round(rule_score), risk_lvl="",
         cond=plan["cond"], summary=summary, pattern_name=plan["name"],
         setup_line=f"{html.escape(leg_txt)}（目前回撤 {plan['depth_now']:.2f}）",
         htf_trend=htf_trend, fib=fib_draw, setup_label="斐波那契", title_word="斐波那契訊號", extra_lines=extra,
         tp2_p=plan["take_profit2"], projection=projection, swing_id=swing_id,
-        stage="entered" if plan["entry_type"] == "市價進場" else "limit",
+        stage="entered" if is_entry else "limit",
         reply_to=(prev or {}).get("msg_id") if same_swing else None,
+        score_label="規則評分", score_value=rule_score,
     )
+
+
+# ==================== 歷史回測（P0） ====================
+def fetch_history(exchange: ccxt.Exchange, symbol: str, tf: str, bars: int) -> pd.DataFrame:
+    """分頁抓歷史 K 線（只留已收盤的）"""
+    tf_ms = TF_MINUTES_MAP[tf] * 60_000
+    since = int(time.time() * 1000) - (bars + 5) * tf_ms
+    rows: list[list[float]] = []
+    while len(rows) < bars + 5:
+        chunk = exchange.fetch_ohlcv(symbol, timeframe=tf, since=since, limit=1000)
+        if not chunk:
+            break
+        rows += [r for r in chunk if not rows or r[0] > rows[-1][0]]
+        since = int(chunk[-1][0]) + tf_ms
+        if len(chunk) < 2 or since > time.time() * 1000:
+            break
+    return _ohlcv_to_df(rows, tf)
+
+
+def _trend_at(hdf: pd.DataFrame, close_ms: int, htf: str) -> str:
+    """回測用：只看在 close_ms 之前已收盤的大週期 K 線（避免前視偏差）"""
+    h_ms = TF_MINUTES_MAP[htf] * 60_000
+    sub = hdf[hdf["timestamp"] + h_ms <= close_ms]
+    if len(sub) < 55:
+        return "range"
+    c, e20, e50 = (float(sub[x].iloc[-1]) for x in ("close", "ema20", "ema50"))
+    return "up" if c > e50 and e20 > e50 else "down" if c < e50 and e20 < e50 else "range"
+
+
+def run_backtest(symbol: str, tf: str, bars: int) -> str:
+    """
+    逐根 K 線往前走（只用當下已收盤資料）：
+      A 對照組＝每個波段直接掛 0.618/0.786 限價（不等確認）
+      B 正式＝到點位且出現反轉確認才進場（不含 AI 評分與小週期確認，這兩個無法便宜地回測）
+    成交模擬：限價觸價成交；同一根同時碰到止損/止盈一律算止損；扣雙邊手續費；同一時間只持有一筆。
+    """
+    exchange = getattr(ccxt, EXCHANGE_ID)({"enableRateLimit": True})
+    df = add_indicators(fetch_history(exchange, symbol, tf, bars + PLOT_BARS + 60))
+    htf = HTF_MAP.get(tf)
+    hdf = add_indicators(fetch_history(exchange, symbol, htf, bars // 4 + 200)) if htf and HTF_FILTER != "off" else None
+    tf_ms = TF_MINUTES_MAP[tf] * 60_000
+    books: dict[str, list[dict[str, Any]]] = {"A": [], "B": []}
+    open_t: dict[str, dict[str, Any] | None] = {"A": None, "B": None}
+    seen: dict[str, set[str]] = {"A": set(), "B": set()}
+    start = PLOT_BARS + 60
+    print(f"[回測] {symbol} {tf}：{len(df)} 根 K 線，從第 {start} 根開始")
+    for i in range(start, len(df)):
+        row = df.iloc[i]
+        ts, high, low = int(row["timestamp"]), float(row["high"]), float(row["low"])
+        # 1) 先用這根 K 線推進持倉（這根是「訊號之後」的 K 線）
+        for m in ("A", "B"):
+            t = open_t[m]
+            if t is not None:
+                _step_trade(t, ts, high, low)
+                if t.get("done"):
+                    fee_r = 2 * FEE_PCT / 100 * t["entry"] / abs(t["entry"] - t["stop_loss"])
+                    t["filled"] = bool(t.get("triggered"))
+                    t["r"] = t.get("r", 0.0) - (fee_r if t["filled"] else 0.0)
+                    books[m].append(t)
+                    open_t[m] = None
+        # 2) 這根收盤後找新訊號
+        window = df.iloc[: i + 1]
+        setup = find_fib_setup(window)
+        if not setup or "skip" in setup:
+            continue
+        close_ms = ts + tf_ms
+        trend = _trend_at(hdf, close_ms, htf) if hdf is not None else "range"
+        d = setup["direction"]
+        if (HTF_FILTER == "against" and ((d == "long" and trend == "down") or (d == "short" and trend == "up"))) or (
+            HTF_FILTER == "align" and trend != ("up" if d == "long" else "down")
+        ):
+            continue
+        plan = plan_fib_trade(setup, window)
+        if not plan or "skip" in plan:
+            continue
+        ok, _ = _validate_trade_plan(d, plan["entry"], plan["stop_loss"], plan["take_profit"],
+                                     float(row["close"]), setup["atr"], max_entry_atr=99)
+        if not ok:
+            continue
+        sid = f"{setup['a']:.8g}>{setup['b']:.8g}"
+        mode = "B" if plan["entry_type"] == "市價進場" else "A"
+        score = score_fib(setup, plan, setup["seg"], trend, None)[0]
+        if mode == "B" and score < MIN_RULE_SCORE:
+            continue
+        if open_t[mode] is not None or sid in seen[mode]:
+            continue
+        seen[mode].add(sid)
+        open_t[mode] = {
+            "direction": d, "entry_type": "回踩限價" if mode == "A" else "市價進場",
+            "entry": plan["entry"], "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"],
+            "take_profit2": plan["take_profit2"], "triggered": mode == "B", "triggered_ms": close_ms if mode == "B" else None,
+            "expire_ms": close_ms + plan["valid_bars"] * tf_ms, "signal_ms": close_ms, "score": score,
+            "outcome": "open", "symbol": symbol, "tf": tf,
+        }
+    # 輸出
+    lines = [f"📈 <b>回測｜{html.escape(symbol)} {tf}</b>（{len(df) - start} 根 K 線，手續費單邊 {FEE_PCT}%）"]
+    for m, name in (("A", "對照：直接掛 0.618/0.786"), ("B", "正式：到點位＋反轉確認")):
+        lines.append(_perf_line(name, books[m]))
+    b_rows = books["B"]
+    for lo, hi, nm in ((8, 10, "B 評分 8–10"), (6, 7.99, "B 評分 6–8")):
+        rows = [r for r in b_rows if lo <= r["score"] <= hi]
+        if rows:
+            lines.append(_perf_line(nm, rows))
+    lines.append("<i>不含 AI 評分與小週期確認；R＝單筆初始風險。樣本少於 30 筆參考價值有限，請再用不同期間驗證。</i>")
+    out_path = Path(f"backtest_{symbol.split('/')[0]}_{tf}.csv")
+    pd.DataFrame(books["A"] + books["B"]).to_csv(out_path, index=False, encoding="utf-8-sig")
+    print(f"[回測] 交易明細已存到 {out_path}")
+    return "\n".join(lines)
 
 
 
@@ -1544,6 +1879,8 @@ def run(ignore_time_window: bool = False) -> None:
                 last_close = (df["dt"].iloc[-1] + pd.Timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW)
                 print(f"[送 AI 分析] {symbol} {tf}（K 棒收盤 {last_close:%m-%d %H:%M}）")
                 htf_trend = get_htf_trend(exchange, fallback_exchange, symbol, tf, htf_cache) if HTF_FILTER != "off" else "range"
+                if HTF2_MAP.get(tf):
+                    _HTF2[key] = get_htf_trend(exchange, fallback_exchange, symbol, tf, htf_cache, htf=HTF2_MAP[tf])
                 chart = render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI) if STRATEGY == "pattern" else b""
                 jobs.append((symbol, tf, df, chart, htf_trend))
             except Exception as exc:
@@ -1600,7 +1937,14 @@ def run(ignore_time_window: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Crypto AI Two-Stage Vision Watcher")
+    parser = argparse.ArgumentParser(description="Crypto AI Fibonacci Watcher")
     parser.add_argument("--test", action="store_true", help="忽略掃描時機限制，強制掃描一次")
+    parser.add_argument("--backtest", action="store_true", help="跑歷史回測（不呼叫 AI，不推 Telegram）")
+    parser.add_argument("--symbol", default="ETH/USDT:USDT", help="回測幣種")
+    parser.add_argument("--tf", default="1h", help="回測週期")
+    parser.add_argument("--bars", type=int, default=3000, help="回測幾根 K 線")
     args = parser.parse_args()
-    run(ignore_time_window=args.test)
+    if args.backtest:
+        print(re.sub(r"</?\w+>", "", run_backtest(args.symbol, args.tf, args.bars)))
+    else:
+        run(ignore_time_window=args.test)
