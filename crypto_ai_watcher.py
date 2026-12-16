@@ -38,6 +38,12 @@ TIMEFRAMES = os.getenv("TIMEFRAMES", "30m,1h,4h,1d").split(",")
 CANDLE_LIMIT = 200
 PLOT_BARS = 85
 MIN_AI_CONFIDENCE = int(os.getenv("MIN_AI_CONFIDENCE", "7"))
+STRATEGY = os.getenv("STRATEGY", "fib")  # fib=斐波那契（預設）；pattern=舊版型態辨識
+FIB_MIN_LEG_ATR = float(os.getenv("FIB_MIN_LEG_ATR", "4"))   # 波段至少要幾倍 ATR 才算數
+FIB_MAX_BARS_AFTER = int(os.getenv("FIB_MAX_BARS_AFTER", "40"))  # 波段高低點之後最多幾根 K 線內有效
+FIB_PENDING_BARS = int(os.getenv("FIB_PENDING_BARS", "6"))    # 0.618 限價掛單有效幾根 K 線
+FIB_USE_AI = os.getenv("FIB_USE_AI", "1") != "0"              # 斐波那契訊號再給 AI 看圖複審打分
+FIB_LEVELS = (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0)
 # ---- 提高勝率用的過濾（都可用環境變數調整或關閉） ----
 HTF_FILTER = os.getenv("HTF_FILTER", "against")   # against=不做逆大週期趨勢的單；align=必須同向；off=關閉
 MIN_SL_ATR = float(os.getenv("MIN_SL_ATR", "0.8"))  # 止損至少要離入場幾倍 ATR，太窄容易被洗掉
@@ -152,7 +158,8 @@ def is_in_cooldown_precheck(
 
 # -------------------- 點位檢查與槓桿 --------------------
 def _validate_trade_plan(
-    direction: str, entry: float, stop_loss: float, take_profit: float, last_price: float, atr: float
+    direction: str, entry: float, stop_loss: float, take_profit: float, last_price: float, atr: float,
+    max_entry_atr: float | None = None,
 ) -> tuple[bool, str]:
     """程式端再驗一次 AI 的點位：方向、止損距離、風報比、離現價距離"""
     if min(entry, stop_loss, take_profit) <= 0:
@@ -169,7 +176,9 @@ def _validate_trade_plan(
         return False, f"風報比太低 (1:{rr:.2f} < 1:{MIN_RR})"
     if atr > 0 and abs(entry - stop_loss) < MIN_SL_ATR * atr:
         return False, f"止損太窄（只有 {abs(entry - stop_loss) / atr:.2f} 倍 ATR，容易被正常波動洗掉）"
-    if atr > 0 and abs(entry - last_price) > MAX_ENTRY_ATR * atr:
+    if max_entry_atr is None:
+        max_entry_atr = MAX_ENTRY_ATR
+    if atr > 0 and abs(entry - last_price) > max_entry_atr * atr:
         return False, f"入場點離現價太遠（{abs(entry - last_price) / atr:.1f} 倍 ATR）"
     return True, ""
 
@@ -343,6 +352,7 @@ def render_chart_png(
     trend_lines: list | None = None,
     high_score: int | None = None,
     dpi: int = 180,
+    fib: dict[str, Any] | None = None,
 ) -> bytes:
     if "ema20" not in df.columns:
         df = add_indicators(df.copy())
@@ -424,6 +434,24 @@ def render_chart_png(
                             ys.append(py)
                 if len(xs) >= 2:
                     ax_main.plot(xs, ys, color="#b2b5be", linewidth=2.0, alpha=0.9, zorder=5)
+
+        if fib:  # 斐波那契回撤線：從波段起點畫到右側，0.5–0.618 黃金區上色
+            a_bar = int(fib["a_bar"])
+            lv = fib["levels"]
+            if 0.5 in lv and 0.618 in lv:
+                ax_main.fill_between([a_bar, n + 0.5], lv[0.5], lv[0.618], color="#f0b90b", alpha=0.10, zorder=1)
+            for r, price in sorted(lv.items()):
+                col = "#f0b90b" if r in (0.5, 0.618) else "#7e57c2" if r in (0.0, 1.0) else "#9598a1"
+                ax_main.plot([a_bar, n + 0.5], [price, price], color=col, linewidth=0.8, alpha=0.85, zorder=2)
+                ax_main.text(
+                    a_bar - 0.5, price, f"{r:g} ({_fmt_price(price)})", color=col, fontsize=7.5,
+                    va="center", ha="right", zorder=7,
+                    bbox=dict(boxstyle="round,pad=0.12", facecolor="#0b0e11", edgecolor="none", alpha=0.75),
+                )
+            ax_main.plot(
+                [a_bar, int(fib["b_bar"])], [lv[1.0], lv[0.0]], color="#7e57c2", linewidth=1.4,
+                linestyle=":", alpha=0.9, zorder=3,
+            )
 
         if tp_v is not None:
             start_y = entry_v if entry_v is not None else last_price
@@ -911,6 +939,84 @@ def _record_failure(
 
 
 # -------------------- 主流程 --------------------
+def _push_signal(
+    state: dict[str, Any], out: list[str], symbol: str, tf: str, df: pd.DataFrame, *,
+    direction: str, entry_type: str, entry_p: float, sl_p: float, tp_p: float, valid_bars: int,
+    risk_score: int, risk_lvl: str, cond: str, summary: str, pattern_name: str, setup_line: str,
+    trend_lines: Any = None, htf_trend: str = "range", fib: dict[str, Any] | None = None,
+    setup_label: str = "型態", title_word: str = "AI 型態警報", extra_lines: str = "",
+) -> list[str]:
+    """畫標記圖 → 推 Telegram → 記錄冷卻與追蹤（型態版、斐波那契版共用）"""
+    key = f"{symbol}|{tf}"
+    short_sym = html.escape(symbol.split("/")[0])
+    pat_name = html.escape(pattern_name)
+    last_price = float(df["close"].iloc[-1])
+    rr = abs(tp_p - entry_p) / abs(entry_p - sl_p)
+    lev, sl_dist_pct, margin_loss_pct = _suggest_leverage(entry_p, sl_p)
+    tf_mins = TF_MINUTES_MAP.get(tf, 30)
+    close_dt = (df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).to_pydatetime().astimezone(TZ_TW)
+    expire_dt = close_dt + timedelta(minutes=tf_mins * valid_bars)
+    cond_safe = html.escape(cond[:120])
+    summary_safe = html.escape(summary[:300])
+    dir_label = "🟢 做多 LONG" if direction == "long" else "🔴 做空 SHORT"
+    is_high = risk_score >= HIGH_SCORE
+
+    with _render_lock:  # matplotlib 不是 thread-safe，畫圖時排隊
+        marked_chart = render_chart_png(
+            df, symbol, tf, entry=entry_p, stop_loss=sl_p, take_profit=tp_p,
+            trend_lines=trend_lines, high_score=risk_score if is_high else None, fib=fib,
+        )
+    title = (
+        f"🔥 <b>【AI 高分精選 {risk_score}/10】{html.escape(symbol)} ({tf})</b>\n"
+        if is_high else f"🔔 <b>{title_word}｜{html.escape(symbol)} ({tf})</b>\n"
+    )
+    caption = (
+        title
+        + f"• <b>方向</b>：{dir_label}\n"
+        + f"• <b>{setup_label}</b>：{setup_line}\n"
+        + f"• <b>大週期 {HTF_MAP.get(tf, '')}</b>：{HTF_TEXT.get(htf_trend, '')}\n"
+        + f"• <b>AI 評分</b>：{risk_score}/10" + (f"（{html.escape(risk_lvl)}）" if risk_lvl else "") + "\n"
+        + f"• <b>現價</b>：{_fmt_price(last_price)}（K 棒收盤 {close_dt:%m-%d %H:%M}）\n"
+        + f"• <b>進場方式</b>：{entry_type}"
+        + (f"｜{cond_safe}" if cond_safe else "") + "\n"
+        + f"• <b>入場</b> <code>{_fmt_price(entry_p)}</code> ｜ <b>止損</b> <code>{_fmt_price(sl_p)}</code> ｜ "
+        + f"<b>止盈</b> <code>{_fmt_price(tp_p)}</code>（R:R 1:{rr:.1f}）\n"
+        + extra_lines
+        + f"• <b>有效至</b>：{expire_dt:%m-%d %H:%M}（{valid_bars} 根 {tf} K 線內，過了就作廢）\n"
+        + f"• <b>建議倍率</b>：<code>{lev}x</code>（止損距離 {sl_dist_pct:.2f}%，打損約虧保證金 {margin_loss_pct:.0f}%）"
+    )
+    analysis = f"• <b>AI 分析</b>：{summary_safe}\n<i>以上為 AI 判讀，不是投資建議，請自行控管風險。</i>"
+    with _send_lock:
+        msg_id = send_telegram_photo(marked_chart, caption, analysis)
+
+    now_ts = time.time()
+    with _state_lock:
+        state["sent"][key] = {"pattern": pattern_name, "direction": direction, "entry": entry_p, "ts": now_ts}
+        # 反向訊號提醒：同一個幣還有追蹤中的相反方向訊號
+        for old in state["active"].values():
+            if old["symbol"] == symbol and old["direction"] != direction:
+                warn = (
+                    f"🔄 <b>出現反向訊號｜{html.escape(symbol)}</b>\n"
+                    f"{tf} 剛出現「{pat_name}」{'做多' if direction == 'long' else '做空'}訊號，"
+                    f"和這筆 {old['tf']} {'做多' if old['direction'] == 'long' else '做空'}計畫方向相反，請留意。"
+                )
+                with _send_lock:
+                    send_telegram_text(warn, reply_to=old.get("msg_id"))
+        state["active"][f"{key}|{int(now_ts)}"] = {
+            "symbol": symbol, "tf": tf, "pattern": pattern_name, "direction": direction,
+            "entry_type": entry_type, "entry": entry_p, "stop_loss": sl_p, "take_profit": tp_p, "lev": lev,
+            "signal_close_ms": int((df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).timestamp() * 1000),
+            "expire_ms": int(expire_dt.timestamp() * 1000),
+            "triggered": entry_type == "市價進場", "msg_id": msg_id, "sent_key": key, "sent_ts": now_ts,
+            "score": risk_score, "rr": round(rr, 2), "htf": htf_trend,
+        }
+        save_state(state)
+    badge = f"🔥✅ 已發圖（{risk_score}/10）" if is_high else f"✅ 已發圖（{pat_name}，{risk_score}/10）"
+    out.append(f"• <b>{short_sym} ({tf})</b>：{badge}")
+    print(f"[已推播] {symbol} {tf}: {direction} {pattern_name} 評分 {risk_score}/10, 建議 {lev}x")
+    return out
+
+
 def analyze_combo(
     state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame, raw_chart: bytes, htf_trend: str = "range"
 ) -> list[str]:
@@ -998,75 +1104,211 @@ def analyze_combo(
         print(f"[點位校驗過濾] {symbol} {tf}: {reason}")
         return out
 
-    rr = abs(tp_p - entry_p) / abs(entry_p - sl_p)
-    lev, sl_dist_pct, margin_loss_pct = _suggest_leverage(entry_p, sl_p)
-    tf_mins = TF_MINUTES_MAP.get(tf, 30)
-    close_dt = (df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).to_pydatetime().astimezone(TZ_TW)
-    valid_bars = max(1, min(6, _to_int(s2.get("valid_bars"), 3)))
-    expire_dt = close_dt + timedelta(minutes=tf_mins * valid_bars)
-    risk_lvl = html.escape(str(s2.get("risk_level") or ""))
-    cond_safe = html.escape(str(s2.get("entry_condition") or "")[:120])
-    summary_safe = html.escape(str(s2.get("summary") or "")[:300])
-    dir_label = "🟢 做多 LONG" if direction == "long" else "🔴 做空 SHORT"
-    is_high = risk_score >= HIGH_SCORE
-
-    with _render_lock:  # matplotlib 不是 thread-safe，畫圖時排隊
-        marked_chart = render_chart_png(
-            df, symbol, tf, entry=entry_p, stop_loss=sl_p, take_profit=tp_p,
-            trend_lines=s1.get("trend_lines"), high_score=risk_score if is_high else None,
-        )
-    title = (
-        f"🔥 <b>【AI 高分精選 {risk_score}/10】{html.escape(symbol)} ({tf})</b>\n"
-        if is_high else f"🔔 <b>AI 型態警報｜{html.escape(symbol)} ({tf})</b>\n"
+    return _push_signal(
+        state, out, symbol, tf, df,
+        direction=direction, entry_type=entry_type, entry_p=entry_p, sl_p=sl_p, tp_p=tp_p,
+        valid_bars=max(1, min(6, _to_int(s2.get("valid_bars"), 3))), risk_score=risk_score,
+        risk_lvl=str(s2.get("risk_level") or ""), cond=str(s2.get("entry_condition") or ""),
+        summary=str(s2.get("summary") or ""), pattern_name=str(s1.get("pattern_name") or "未命名型態"),
+        setup_line=f"{pat_name}（{html.escape(bias_raw)}）", trend_lines=s1.get("trend_lines"), htf_trend=htf_trend,
     )
-    caption = (
-        title
-        + f"• <b>方向</b>：{dir_label}\n"
-        + f"• <b>型態</b>：{pat_name}（{html.escape(bias_raw)}）\n"
-        + f"• <b>大週期 {HTF_MAP.get(tf, '')}</b>：{HTF_TEXT.get(htf_trend, '')}\n"
-        + f"• <b>AI 評分</b>：{risk_score}/10（{risk_lvl}）\n"
-        + f"• <b>現價</b>：{_fmt_price(last_price)}（K 棒收盤 {close_dt:%m-%d %H:%M}）\n"
-        + f"• <b>進場方式</b>：{entry_type}"
-        + (f"｜{cond_safe}" if cond_safe else "") + "\n"
-        + f"• <b>入場</b> <code>{_fmt_price(entry_p)}</code> ｜ <b>止損</b> <code>{_fmt_price(sl_p)}</code> ｜ "
-        + f"<b>止盈</b> <code>{_fmt_price(tp_p)}</code>（R:R 1:{rr:.1f}）\n"
-        + f"• <b>有效至</b>：{expire_dt:%m-%d %H:%M}（{valid_bars} 根 {tf} K 線內，過了就作廢）\n"
-        + f"• <b>建議倍率</b>：<code>{lev}x</code>（止損距離 {sl_dist_pct:.2f}%，打損約虧保證金 {margin_loss_pct:.0f}%）"
+
+
+# ==================== 斐波那契策略 ====================
+def find_fib_setup(df: pd.DataFrame) -> dict[str, Any] | None:
+    """
+    在圖上的範圍（最近 PLOT_BARS 根）找最大的一段波段：
+      - 低點在前、高點在後 = 上漲波段 → 等回撤做多
+      - 高點在前、低點在後 = 下跌波段 → 等反彈做空
+    回傳波段資訊；不成立回傳 None 並印出原因。
+    """
+    seg = df.tail(PLOT_BARS).reset_index(drop=True)
+    n = len(seg)
+    atr = float(seg["atr"].iloc[-1])
+    # 同價位時取最後出現的那根（波段起點貼近真正開始發動的位置）
+    hi_i, lo_i = int(seg["high"][::-1].idxmax()), int(seg["low"][::-1].idxmin())
+    hi, lo = float(seg["high"].iloc[hi_i]), float(seg["low"].iloc[lo_i])
+    up = lo_i < hi_i
+    a_bar, b_bar = (lo_i, hi_i) if up else (hi_i, lo_i)   # a = 波段起點(1.0)，b = 波段終點(0)
+    a, b = (lo, hi) if up else (hi, lo)
+    leg = abs(b - a)
+    bars_after = n - 1 - b_bar
+    if atr <= 0 or leg < FIB_MIN_LEG_ATR * atr:
+        return {"skip": f"波段太小（{leg / atr if atr else 0:.1f} 倍 ATR < {FIB_MIN_LEG_ATR}）"}
+    if b_bar - a_bar < 5:
+        return {"skip": "波段 K 線數太少"}
+    if bars_after < 2:
+        return {"skip": "波段還在延伸，尚未開始回撤"}
+    if bars_after > FIB_MAX_BARS_AFTER:
+        return {"skip": f"波段高低點已過 {bars_after} 根 K 線，太舊"}
+    lv = {r: (b - r * (b - a)) for r in FIB_LEVELS}
+    depth = lambda px: (b - px) / (b - a)  # 0=波段終點，1=波段起點
+    closes_after = seg["close"].iloc[b_bar + 1:]
+    max_depth_close = max(depth(float(c)) for c in closes_after)
+    if max_depth_close > 0.886:
+        return {"skip": "回撤已收盤超過 0.886，波段失效"}
+    return {
+        "direction": "long" if up else "short", "a": a, "b": b, "a_bar": a_bar, "b_bar": b_bar,
+        "levels": lv, "depth": depth, "atr": atr, "bars_after": bars_after, "seg": seg,
+    }
+
+
+def plan_fib_trade(setup: dict[str, Any], df: pd.DataFrame) -> dict[str, Any] | None:
+    """依目前價格在斐波那契的位置決定：市價進場（回撤區出現止跌/止漲 K 棒）或 0.618 限價掛單"""
+    seg, lv, depth, atr = setup["seg"], setup["levels"], setup["depth"], setup["atr"]
+    long_ = setup["direction"] == "long"
+    last = seg.iloc[-1]
+    o, h, l, c = (float(last[x]) for x in ("open", "high", "low", "close"))
+    d_now = depth(c)
+    # 最近 3 根最深碰到哪
+    recent = seg.tail(3)
+    d_touch = max(depth(float(x)) for x in (recent["low"] if long_ else recent["high"]))
+    rng = max(h - l, 1e-12)
+    if long_:
+        rejection = c > o and (c - l) / rng >= 0.6        # 收紅且收在 K 棒上半部（下影線止跌）
+    else:
+        rejection = c < o and (h - c) / rng >= 0.6        # 收黑且收在下半部（上影線止漲）
+
+    # 止損：0.786 外側或最近極端價外側，再加 0.25 ATR 緩衝
+    if long_:
+        sl = min(lv[0.786], float(recent["low"].min())) - 0.25 * atr
+    else:
+        sl = max(lv[0.786], float(recent["high"].max())) + 0.25 * atr
+    ext1272 = setup["b"] + 0.272 * (setup["b"] - setup["a"])
+    ext1618 = setup["b"] + 0.618 * (setup["b"] - setup["a"])
+
+    if d_touch >= 0.5 and 0.382 <= d_now <= 0.786 and rejection:
+        zone = "0.618–0.786" if d_touch >= 0.618 else "0.5–0.618 黃金區"
+        entry, etype, bars = c, "市價進場", 3
+        cond = f"已回撤到 {zone}，最新 K 棒出現{'止跌' if long_ else '止漲'}訊號"
+        name = f"斐波那契回撤 {('0.618' if d_touch >= 0.618 else '0.5')}"
+    elif 0.236 <= d_now < 0.5:
+        zone = "等待回撤到 0.618"
+        entry, etype, bars = lv[0.618], "回踩限價", FIB_PENDING_BARS
+        cond = f"掛在 0.618（{_fmt_price(lv[0.618])}），沒回到就不進"
+        name = "斐波那契 0.618 掛單"
+        sl = (lv[0.786] - 0.25 * atr) if long_ else (lv[0.786] + 0.25 * atr)
+    else:
+        return {"skip": f"目前回撤 {d_now:.2f}，不在可進場位置" + ("" if rejection else "，也沒有止跌/止漲 K 棒")}
+
+    tp = setup["b"]  # 先看回到波段高/低點
+    if abs(tp - entry) / max(abs(entry - sl), 1e-12) < MIN_RR:
+        tp = ext1272  # 風報比不夠就改看 1.272 延伸
+    return {
+        "entry": entry, "stop_loss": sl, "take_profit": tp, "entry_type": etype, "valid_bars": bars,
+        "cond": cond, "name": name, "zone": zone, "depth_now": d_now, "ext1272": ext1272, "ext1618": ext1618,
+    }
+
+
+def fib_ai_review(
+    symbol: str, tf: str, df: pd.DataFrame, chart: bytes, setup: dict[str, Any], plan: dict[str, Any], htf_trend: str
+) -> dict[str, Any]:
+    """讓 AI 看畫好斐波那契的圖，只負責打分與說明，不改點位"""
+    recent = df.tail(20)[["dt", "open", "high", "low", "close", "volume", "rsi"]].copy()
+    recent["dt"] = recent["dt"].dt.tz_convert(TZ_TW).dt.strftime("%m-%d %H:%M")
+    dir_txt = "做多" if setup["direction"] == "long" else "做空"
+    prompt = f"""你是嚴格的加密貨幣交易風控官，專精斐波那契回撤交易。圖上是 {symbol} ({timeframe_label(tf)}) 的 K 線，
+紫色虛線是程式找出的波段（{_fmt_price(setup['a'])} → {_fmt_price(setup['b'])}），橫線為斐波那契回撤位，黃色區為 0.5–0.618。
+程式的計畫：{dir_txt}，{plan['entry_type']}，入場 {_fmt_price(plan['entry'])}，止損 {_fmt_price(plan['stop_loss'])}，止盈 {_fmt_price(plan['take_profit'])}。
+條件：{plan['cond']}。大週期（{HTF_MAP.get(tf, tf)}）趨勢：{HTF_TEXT.get(htf_trend, '不明確')}。
+最近 20 根 K 線（UTC+8）：
+{recent.round(5).to_string(index=False)}
+
+請評估這筆斐波那契計畫：
+- 波段是否乾淨、明確（不是盤整中隨便抓的高低點）
+- 回撤是否有序（不是一根大 K 直接砸穿）、回撤區是否和前高前低、均線等支撐壓力重疊
+- 是否順大週期趨勢、量能與 RSI 是否配合
+risk_score 1～10 整數（代表信心，不是勝率）；任何一項明顯不合格請給 5 以下。
+
+只回傳純 JSON：
+{{"risk_score": 整數, "risk_level": "低風險" 或 "中風險" 或 "高風險", "summary": "用 2 句繁體中文說明理由與操作重點"}}"""
+    return _call_gemini([
+        {"text": prompt},
+        {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(chart).decode("utf-8")}},
+    ])
+
+
+def timeframe_label(tf: str) -> str:
+    return f"{tf} 週期"
+
+
+def analyze_fib(
+    state: dict[str, Any], symbol: str, tf: str, df: pd.DataFrame, _raw_chart: bytes | None, htf_trend: str = "range"
+) -> list[str]:
+    """斐波那契版：程式找波段與點位 → 過濾 → AI 看圖打分 → 推播"""
+    out: list[str] = []
+    short_sym = html.escape(symbol.split("/")[0])
+    tag = f"• <b>{short_sym} ({tf})</b>："
+
+    setup = find_fib_setup(df)
+    if not setup or "skip" in setup:
+        reason = (setup or {}).get("skip", "找不到波段")
+        out.append(tag + f"無斐波那契機會（{html.escape(reason)}）")
+        print(f"[斐波那契] {symbol} {tf} 略過：{reason}")
+        return out
+    direction = setup["direction"]
+
+    against = (direction == "long" and htf_trend == "down") or (direction == "short" and htf_trend == "up")
+    not_aligned = (direction == "long" and htf_trend != "up") or (direction == "short" and htf_trend != "down")
+    if (HTF_FILTER == "against" and against) or (HTF_FILTER == "align" and not_aligned):
+        out.append(tag + f"🚫 逆大週期趨勢（{HTF_MAP.get(tf)} {HTF_TEXT[htf_trend]}），不推播")
+        print(f"[大週期過濾] {symbol} {tf} {direction} vs {htf_trend}")
+        return out
+
+    plan = plan_fib_trade(setup, df)
+    if not plan or "skip" in plan:
+        reason = (plan or {}).get("skip", "")
+        out.append(tag + f"有波段但{html.escape(reason)}")
+        print(f"[斐波那契] {symbol} {tf} {direction} 波段成立，但{reason}")
+        return out
+
+    last_price = float(df["close"].iloc[-1])
+    atr = setup["atr"]
+    ok, reason = _validate_trade_plan(
+        direction, plan["entry"], plan["stop_loss"], plan["take_profit"], last_price, atr,
+        max_entry_atr=None if plan["entry_type"] == "市價進場" else 99,
     )
-    analysis = f"• <b>AI 分析</b>：{summary_safe}\n<i>以上為 AI 判讀，不是投資建議，請自行控管風險。</i>"
-    with _send_lock:
-        msg_id = send_telegram_photo(marked_chart, caption, analysis)
+    if ok and plan["entry_type"] == "市價進場":
+        rsi = _to_float(df["rsi"].iloc[-1]) or 50
+        if (direction == "long" and rsi >= RSI_CHASE) or (direction == "short" and rsi <= 100 - RSI_CHASE):
+            ok, reason = False, f"RSI {rsi:.0f} 過於極端"
+    if not ok:
+        out.append(tag + f"⚠️ 點位校驗未通過（{html.escape(reason)}）")
+        print(f"[點位校驗過濾] {symbol} {tf}: {reason}")
+        return out
 
-    now_ts = time.time()
-    with _state_lock:
-        state["sent"][key] = {
-            "pattern": s1.get("pattern_name"), "direction": direction,
-            "entry": entry_p, "ts": now_ts,
-        }
-        # 反向訊號提醒：同一個幣還有追蹤中的相反方向訊號
-        for old in state["active"].values():
-            if old["symbol"] == symbol and old["direction"] != direction:
-                warn = (
-                    f"🔄 <b>出現反向訊號｜{html.escape(symbol)}</b>\n"
-                    f"{tf} 剛出現「{pat_name}」{'做多' if direction == 'long' else '做空'}訊號，"
-                    f"和這筆 {old['tf']} {'做多' if old['direction'] == 'long' else '做空'}計畫方向相反，請留意。"
-                )
-                with _send_lock:
-                    send_telegram_text(warn, reply_to=old.get("msg_id"))
-        state["active"][f"{key}|{int(now_ts)}"] = {
-            "symbol": symbol, "tf": tf, "pattern": s1.get("pattern_name"), "direction": direction,
-            "entry_type": entry_type, "entry": entry_p, "stop_loss": sl_p, "take_profit": tp_p, "lev": lev,
-            "signal_close_ms": int((df["dt"].iloc[-1] + timedelta(minutes=tf_mins)).timestamp() * 1000),
-            "expire_ms": int(expire_dt.timestamp() * 1000),
-            "triggered": entry_type == "市價進場", "msg_id": msg_id, "sent_key": key, "sent_ts": now_ts,
-            "score": risk_score, "rr": round(rr, 2), "htf": htf_trend,
-        }
-        save_state(state)
-    badge = f"🔥✅ 已發圖（{risk_score}/10）" if is_high else f"✅ 已發圖（{pat_name}，{risk_score}/10）"
-    out.append(f"• <b>{short_sym} ({tf})</b>：{badge}")
-    print(f"[已推播] {symbol} {tf}: {direction} 評分 {risk_score}/10, 建議 {lev}x")
+    fib_draw = {"levels": setup["levels"], "a_bar": setup["a_bar"], "b_bar": setup["b_bar"]}
+    score, risk_lvl, summary = 7, "", "程式依斐波那契規則產生（未經 AI 複審）。"
+    if FIB_USE_AI:
+        with _render_lock:
+            review_chart = render_chart_png(
+                df, symbol, tf, entry=plan["entry"], stop_loss=plan["stop_loss"], take_profit=plan["take_profit"],
+                fib=fib_draw, dpi=CHART_DPI_AI,
+            )
+        rv = fib_ai_review(symbol, tf, df, review_chart, setup, plan, htf_trend)
+        score = max(0, min(10, _to_int(rv.get("risk_score"), 0)))
+        risk_lvl, summary = str(rv.get("risk_level") or ""), str(rv.get("summary") or "")
+        if score < MIN_AI_CONFIDENCE:
+            out.append(tag + f"🟡 {html.escape(plan['name'])} 但 AI 評分 {score}/10（未達 {MIN_AI_CONFIDENCE}）")
+            print(f"[AI 複審過濾] {symbol} {tf} {plan['name']} 評分 {score}/10")
+            return out
 
-    return out
+    lv = setup["levels"]
+    leg_txt = f"{'上漲' if direction == 'long' else '下跌'}波段 {_fmt_price(setup['a'])} → {_fmt_price(setup['b'])}"
+    extra = (
+        f"• <b>關鍵位</b>：0.5 <code>{_fmt_price(lv[0.5])}</code> ｜ 0.618 <code>{_fmt_price(lv[0.618])}</code> ｜ "
+        f"0.786 <code>{_fmt_price(lv[0.786])}</code>\n"
+        f"• <b>延伸目標</b>：1.272 <code>{_fmt_price(plan['ext1272'])}</code> ｜ 1.618 <code>{_fmt_price(plan['ext1618'])}</code>\n"
+    )
+    return _push_signal(
+        state, out, symbol, tf, df,
+        direction=direction, entry_type=plan["entry_type"], entry_p=plan["entry"], sl_p=plan["stop_loss"],
+        tp_p=plan["take_profit"], valid_bars=plan["valid_bars"], risk_score=score, risk_lvl=risk_lvl,
+        cond=plan["cond"], summary=summary, pattern_name=plan["name"],
+        setup_line=f"{html.escape(leg_txt)}（目前回撤 {plan['depth_now']:.2f}）",
+        htf_trend=htf_trend, fib=fib_draw, setup_label="斐波那契", title_word="斐波那契訊號", extra_lines=extra,
+    )
+
 
 
 def run(ignore_time_window: bool = False) -> None:
@@ -1130,16 +1372,18 @@ def run(ignore_time_window: bool = False) -> None:
                 last_close = (df["dt"].iloc[-1] + pd.Timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW)
                 print(f"[送 AI 分析] {symbol} {tf}（K 棒收盤 {last_close:%m-%d %H:%M}）")
                 htf_trend = get_htf_trend(exchange, fallback_exchange, symbol, tf, htf_cache) if HTF_FILTER != "off" else "range"
-                jobs.append((symbol, tf, df, render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI), htf_trend))
+                chart = render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI) if STRATEGY == "pattern" else b""
+                jobs.append((symbol, tf, df, chart, htf_trend))
             except Exception as exc:
                 _record_failure(state, symbol, tf, exc, status_lines, error_lines)
     save_state(state)
     print(f"[資料準備完成] {len(jobs)} 組要給 AI 分析，同時跑 {MAX_WORKERS} 組（{time.time() - t0:.0f}s）")
 
     # ---- 第二步：AI 分析（最花時間，多組同時跑） ----
+    analyzer = analyze_combo if STRATEGY == "pattern" else analyze_fib
     with ThreadPoolExecutor(max_workers=max(1, MAX_WORKERS)) as pool:
         futures = {
-            pool.submit(analyze_combo, state, s, tf, df, chart, htf): (s, tf) for s, tf, df, chart, htf in jobs
+            pool.submit(analyzer, state, s, tf, df, chart, htf): (s, tf) for s, tf, df, chart, htf in jobs
         }
         for fut in as_completed(futures):
             symbol, tf = futures[fut]
