@@ -31,6 +31,7 @@ jobs:
 
       - name: 執行 AI 盯盤程式
         env:
+          HISTORY_FILE: "sent_history.json"
           EXCHANGE_ID: "bingx" 
           SYMBOLS: "BTC/USDT:USDT,ETH/USDT:USDT,SOL/USDT:USDT,SUI/USDT:USDT,ZEC/USDT:USDT"
           TIMEFRAMES: "30m,1h,4h,1d"
