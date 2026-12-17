@@ -777,24 +777,56 @@ def send_telegram_text(text: str, reply_to: int | None = None) -> None:
     _tg_post("sendMessage", json=body)
 
 
+SPLIT_MESSAGES = os.getenv("SPLIT_MESSAGES", "0") == "1"  # 1＝內容太長時拆成兩則（舊行為）；預設一律一則
+# 太長時依序刪掉的段落（越前面越先刪），保留方向、點位、資格、失效價等核心資訊
+CAPTION_DROP_ORDER = (
+    "歷史參考", "規則評分明細", "反向風險", "AI 分析", "以上為 AI", "關鍵位", "OB/FVG", "情境",
+    "確認後重算", "大週期", "建議倍率", "槓桿", "AI 評分", "止損距離", "現價", "斐波那契", "型態",
+)
+
+
+def _visible_len(text: str) -> int:
+    """Telegram 計算長度時不含 HTML 標籤，&lt; 之類算 1 個字"""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
+
+
+def fit_caption(text: str, limit: int = 1024) -> str:
+    """把訊息塞進一張圖的說明：先縮短 AI 分析，再依 CAPTION_DROP_ORDER 刪掉次要段落"""
+    blocks: list[list[str]] = []
+    for line in text.split("\n"):  # 縮排行（情境的 ①②③、倉位提醒）跟著上一段
+        if blocks and (line.startswith("  ") or not line.strip()):
+            blocks[-1].append(line)
+        else:
+            blocks.append([line])
+    join = lambda bs: "\n".join("\n".join(b) for b in bs)
+    for b in blocks:  # AI 分析先縮短
+        if "AI 分析" in b[0] and _visible_len(b[0]) > 120:
+            plain = html.unescape(re.sub(r"<[^>]+>", "", b[0]))
+            b[0] = "• <b>AI 分析</b>：" + html.escape(plain.split("：", 1)[-1][:100]) + "…"
+    for key in CAPTION_DROP_ORDER:
+        if _visible_len(join(blocks)) <= limit:
+            break
+        blocks = [b for b in blocks if key not in b[0]]
+    out = join(blocks)
+    while _visible_len(out) > limit and "\n" in out:  # 還是太長：從最後一行往前刪
+        out = out.rsplit("\n", 1)[0]
+    return out
+
+
 def send_telegram_photo(
     image_bytes: bytes, caption: str, extra_text: str = "", reply_to: int | None = None
 ) -> int | None:
-    """圖片說明超過 Telegram 上限時，自動把後半段改成另一則文字訊息"""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[模擬推播] 未設定 Telegram，訊息內容如下：\n" + caption + "\n" + extra_text)
-        return None
+    """預設一張圖一則訊息：超過 Telegram 1024 字上限就精簡內容；SPLIT_MESSAGES=1 才拆成兩則"""
     full = caption + ("\n" + extra_text if extra_text else "")
-    if len(full) <= CAPTION_LIMIT:
-        use_caption = full
-    else:  # 依「整行」切，避免把 HTML 標籤切壞；放不下的行改成另一則文字
-        use_caption, rest = "", []
-        for line in caption.split("\n"):
-            if not rest and len(use_caption) + len(line) + 1 <= CAPTION_LIMIT:
-                use_caption += ("\n" if use_caption else "") + line
-            else:
-                rest.append(line)
-        extra_text = "\n".join(rest + ([extra_text] if extra_text else []))
+    if _visible_len(full) <= 1024:
+        use_caption, rest = full, ""
+    elif not SPLIT_MESSAGES:
+        use_caption, rest = fit_caption(full), ""
+    else:
+        use_caption, rest = fit_caption(caption), full
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print(f"[模擬推播] 未設定 Telegram（{_visible_len(use_caption)} 字），訊息內容如下：\n" + use_caption)
+        return None
     result = _tg_post(
         "sendPhoto",
         data={
@@ -804,9 +836,9 @@ def send_telegram_photo(
         },
         files={"photo": ("chart.png", image_bytes, "image/png")},
     )
-    if use_caption != full and extra_text:
+    if rest:
         try:  # 圖已經發出去了，補充文字失敗不要讓整筆重來（避免重複推播）
-            send_telegram_text(extra_text, reply_to=result.get("message_id"))
+            send_telegram_text(rest, reply_to=result.get("message_id"))
         except Exception as exc:
             print(f"[Telegram 補充文字失敗] {_redact(str(exc))}")
     return result.get("message_id")
