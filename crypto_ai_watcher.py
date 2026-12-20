@@ -46,7 +46,10 @@ FIB_AT_LEVEL_ATR = float(os.getenv("FIB_AT_LEVEL_ATR", "0.3"))  # 現價離 0.61
 FIB_CONFIRM_MIN = int(os.getenv("FIB_CONFIRM_MIN", "1"))     # 到點位後至少要幾個反轉確認才叫你進場
 FIB_SL_ATR = float(os.getenv("FIB_SL_ATR", "0.5"))           # 止損放在結構高/低點外側幾倍 ATR
 FIB_INVALID_LEVEL = float(os.getenv("FIB_INVALID_LEVEL", "0.786"))  # 收盤超過（或剛好等於）這個回撤位＝構想失效
-STRATEGY_VERSION = "fib-v11"  # 寫進訊號編號與事件紀錄；同一商品＋週期＋收盤時間＋版本只處理一次
+STRATEGY_VERSION = "fib-v12"  # 寫進訊號編號與事件紀錄；同一商品＋週期＋收盤時間＋版本只處理一次
+FIB_CONFIRM_MODE = os.getenv("FIB_CONFIRM_MODE", "next")  # next＝候選K＋下一根收盤確認（ZEC 報告）；same_bar＝舊版同根反轉確認
+INVALID_EXIT = os.getenv("INVALID_EXIT", "1") != "0"  # 已成交後收盤越過失效價就先出場；0＝成交後只看硬止損
+SHOW_FILLED_ZONES = os.getenv("SHOW_FILLED_ZONES", "0") == "1"  # 已回補的 OB/FVG 預設不畫
 PIVOT_K = int(os.getenv("PIVOT_K", "2"))  # 轉折高低點：左右各幾根已收盤 K 棒都要嚴格低於/高於中間那根
 # ---- 升級建議：風控 / 評分 / 出場 ----
 ACCOUNT_BALANCE = float(os.getenv("ACCOUNT_BALANCE", "0"))  # 帳戶資金（USDT），0＝不顯示倉位計算
@@ -260,7 +263,9 @@ def fetch_ohlcv(
     last_err: Exception | None = None
     for attempt in range(1, 3):
         try:
-            return _ohlcv_to_df(exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit), timeframe)
+            d = _ohlcv_to_df(exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit), timeframe)
+            d.attrs["source"] = exchange.id
+            return d
         except Exception as exc:
             last_err = exc
             print(f"[重試 {attempt}/2] {exchange.id} 抓取 {symbol} {timeframe} 失敗: {exc}")
@@ -268,7 +273,9 @@ def fetch_ohlcv(
 
     if fallback_exchange is not None:
         print(f"[切換備援] 改用 {fallback_exchange.id} 抓取 {symbol} {timeframe}")
-        return _ohlcv_to_df(fallback_exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit), timeframe)
+        d = _ohlcv_to_df(fallback_exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit), timeframe)
+        d.attrs["source"] = fallback_exchange.id
+        return d
 
     raise RuntimeError(f"無法取得 {symbol} {timeframe} 資料: {last_err}")
 
@@ -447,9 +454,14 @@ def render_chart_png(
         ax_main = axes[0]
         n = len(ohlcv_df)
         # 標題移出價格區：左邊商品週期，右邊觀察價／取消條件／止損
-        ax_main.set_title(title_str, loc="left", fontsize=11, color="#eaecef", fontweight="bold", pad=8)
+        if marks and marks.get("bar_info"):
+            ax_main.text(0, 1.006, marks["bar_info"], transform=ax_main.transAxes, fontsize=7.5, color="#848e9c",
+                         va="bottom", ha="left")
+        ax_main.set_title(title_str, loc="left", fontsize=11, color="#eaecef", fontweight="bold",
+                          pad=20 if marks and marks.get("bar_info") else 8)
         if marks and marks.get("info"):
-            ax_main.set_title(marks["info"], loc="right", fontsize=8.5, color="#f0b90b", pad=8)
+            ax_main.set_title(marks["info"], loc="right", fontsize=8, color="#f0b90b",
+                              pad=20 if marks.get("bar_info") else 8)
         if len(axes) > 2:  # 均線與量能說明放在成交量區
             ax_v = axes[2]
             ax_v.text(0.005, 0.95, "EMA20", color="#29b6f6", fontsize=7.5, transform=ax_v.transAxes, va="top", ha="left")
@@ -488,9 +500,14 @@ def render_chart_png(
             lv = fib["levels"]
             if 0.5 in lv and 0.618 in lv:
                 ax_main.fill_between([a_bar, n + 0.5], lv[0.5], lv[0.618], color="#f0b90b", alpha=0.10, zorder=1)
+            x_end = n + max(18, proj_ext + 16)
             for r, price in sorted(lv.items()):
                 col = "#f0b90b" if r in (0.5, 0.618) else "#7e57c2" if r in (0.0, 1.0) else "#9598a1"
                 ax_main.plot([a_bar, n + 0.5], [price, price], color=col, linewidth=0.8, alpha=0.85, zorder=2)
+                ax_main.plot([n + 0.5, x_end], [price, price], color=col, linewidth=0.6, alpha=0.4, zorder=2)  # 延伸到右側
+                if entry_v is not None and 0 < r < 1 and min(last_price, entry_v) < price < max(last_price, entry_v):
+                    ax_main.text(n + 0.6, price, f"{r:g} {_fmt_price(price)} ", color=col, fontsize=7.5, va="bottom",
+                                 ha="left", zorder=7)  # 現價到觀察價之間沿途的壓力/支撐
                 ax_main.text(
                     a_bar - 0.5, price, f"{r:g} ({_fmt_price(price)})", color=col, fontsize=7.5,
                     va="center", ha="right", zorder=7,
@@ -503,11 +520,13 @@ def render_chart_png(
 
         if marks:  # OB / FVG 區域、BOS、CHoCH、確認 K 棒、失效價
             for z in marks.get("zones", []):
+                if z["filled"] and not SHOW_FILLED_ZONES:
+                    continue  # 已回補（FVG 被完全回補／OB 被收盤穿越）預設不畫，避免蓋住 K 棒
                 col = "#42a5f5" if z["kind"] == "FVG" else "#ab47bc"
                 x0 = max(0, int(z["bar"]))  # 和圖上同一段 K 線的索引
-                ax_main.fill_between([x0, n + 0.5], z["lo"], z["hi"], color=col, alpha=0.08 if z["filled"] else 0.18, zorder=1)
-                ax_main.text(x0 + 0.3, z["hi"], f"{z['kind']}{' (filled)' if z['filled'] else ''}", color=col,
-                             fontsize=7.5, va="bottom", ha="left", zorder=7)
+                ax_main.fill_between([x0, n + 0.5], z["lo"], z["hi"], color=col, alpha=0.06 if z["filled"] else 0.14, zorder=1)
+                ax_main.text(n + 0.6, (z["lo"] + z["hi"]) / 2, f"{z['kind']}{' (filled)' if z['filled'] else ''}", color=col,
+                             fontsize=7, va="center", ha="left", zorder=7)
             bos = marks.get("bos")
             if bos:
                 ax_main.plot([bos[0], bos[1]], [bos[2], bos[2]], color="#eaecef", linewidth=1, linestyle="--", zorder=4)
@@ -527,8 +546,15 @@ def render_chart_png(
                              fontsize=7.5, va="bottom", ha="left", zorder=7)
             if stx.get("hl"):
                 hj, hp = stx["hl"]
-                ax_main.text(hj, hp, "HL" if not marks.get("long", True) else "LH", color="#b2b5be", fontsize=7.5,
-                             va="top" if not marks.get("long", True) else "bottom", ha="center", zorder=7)
+                short_m = not marks.get("long", True)
+                bj = marks.get("b_bar")
+                if bj is not None:  # 用兩個低（高）點說明：L → HL（做多時 H → LH）
+                    bp = float(plot_df["low"].iloc[bj] if short_m else plot_df["high"].iloc[bj])
+                    ax_main.plot([bj, hj], [bp, hp], color="#b2b5be", linewidth=0.9, linestyle=":", zorder=4)
+                    ax_main.text(bj, bp, "L" if short_m else "H", color="#b2b5be", fontsize=7.5,
+                                 va="top" if short_m else "bottom", ha="center", zorder=7)
+                ax_main.text(hj, hp, "HL" if short_m else "LH", color="#b2b5be", fontsize=7.5,
+                             va="top" if short_m else "bottom", ha="center", zorder=7)
             if marks.get("choch") is not None:
                 ax_main.axhline(marks["choch"], xmin=0.8, color="#26c6da", linewidth=1, linestyle=":", zorder=4)
                 ax_main.text(n - 1, marks["choch"], "CHoCH ", color="#26c6da", fontsize=7.5, va="bottom", ha="right", zorder=7)
@@ -541,20 +567,29 @@ def render_chart_png(
             same_px = entry_v is not None and marks.get("invalid") is not None and abs(marks["invalid"] - entry_v) < 1e-9
             if marks.get("invalid") is not None and not same_px:  # 和觀察價同價時只畫一條（規則寫在標題列）
                 ax_main.axhline(marks["invalid"], color="#ff9800", linestyle=(0, (4, 3)), linewidth=1, alpha=0.9)
-                ax_main.text(n + 0.5, marks["invalid"], f"Invalid {_fmt_price(marks['invalid'])} ", color="#ff9800",
+                inv_lab = ("Cancel if unfilled (close) " if marks.get("cancel_px") is not None else "Exit on close ")
+                ax_main.text(n + 0.5, marks["invalid"], f"{inv_lab}{_fmt_price(marks['invalid'])} ", color="#ff9800",
                              fontsize=7.5, va="bottom", ha="right", zorder=7)
 
         if projection:  # 預測走勢：現價 → 回撤到入場 → 止盈 1 → 止盈 2
             xs = [n - 1] + [n - 1 + p[0] for p in projection]
             ys = [last_price] + [p[1] for p in projection]
-            ax_main.plot(xs, ys, color="#f0b90b", linewidth=1.8, linestyle="--", alpha=0.95, zorder=6)
-            ax_main.scatter(xs[1:], ys[1:], color="#f0b90b", s=22, zorder=7)
-            ax_main.text(xs[-1], ys[-1], "Scenario (hypothetical)\n", color="#f0b90b", fontsize=7, va="bottom",
-                         ha="right", alpha=0.8, zorder=8)
+            watch_only = (marks or {}).get("cancel_px") is not None  # 觀察階段：只強調到下一個觀察位，遠端目標淡化
+            if watch_only and len(xs) > 2:
+                ax_main.plot(xs[:2], ys[:2], color="#f0b90b", linewidth=1.6, linestyle="--", alpha=0.9, zorder=6)
+                ax_main.plot(xs[1:], ys[1:], color="#f0b90b", linewidth=1.0, linestyle=":", alpha=0.3, zorder=6)
+                ax_main.text(xs[2], ys[2], "if confirmed\n", color="#f0b90b", fontsize=7, va="bottom", ha="right",
+                             alpha=0.5, zorder=8)
+            else:
+                ax_main.plot(xs, ys, color="#f0b90b", linewidth=1.8, linestyle="--", alpha=0.95, zorder=6)
+                ax_main.text(xs[-1], ys[-1], "Scenario (hypothetical)\n", color="#f0b90b", fontsize=7, va="bottom",
+                             ha="right", alpha=0.8, zorder=8)
+            ax_main.scatter(xs[1:], ys[1:], color="#f0b90b", s=22, zorder=7, alpha=0.5 if watch_only else 1)
             cpx = (marks or {}).get("cancel_px")
             if cpx is not None and len(xs) > 1:  # 取消情境：越過觀察價/失效價收盤 → 原路徑作廢
-                ax_main.plot([xs[1], xs[1] + 4], [ys[1], cpx], color="#9598a1", linewidth=1.4, linestyle="--", zorder=6)
-                ax_main.text(xs[1] + 4, cpx, " Cancel", color="#9598a1", fontsize=7.5, va="center", ha="left", zorder=8)
+                ax_main.plot([xs[1], xs[1] + 4], [ys[1], cpx], color="#ff9800", linewidth=1.3, linestyle="--", alpha=0.8, zorder=6)
+                ax_main.text(xs[1] + 4, cpx, " Cancel (unfilled, close)", color="#ff9800", fontsize=7.5, va="bottom",
+                             ha="left", zorder=8)
             for (x_, y_), (_, _, lab) in zip(zip(xs[1:], ys[1:]), projection):
                 ax_main.text(
                     x_, y_, f" {lab}", color="#f0b90b", fontsize=8, va="bottom", ha="center", zorder=8,
@@ -589,7 +624,7 @@ def render_chart_png(
         if entry_v is not None:
             lines_to_draw.append(((marks or {}).get("entry_label", "Entry"), entry_v, "#eaecef", "#1e2329", "-."))
         if sl_v is not None:
-            lines_to_draw.append(("SL", sl_v, "#f6465d", "#2c1117", "--"))
+            lines_to_draw.append(("SL" if (marks or {}).get("cancel_px") is None else "SL (after fill)", sl_v, "#f6465d", "#2c1117", "--"))
 
         if lines_to_draw:
             lines_to_draw.sort(key=lambda item: item[1])
@@ -976,7 +1011,7 @@ def _step_trade(t: dict[str, Any], ts: int, high: float, low: float, close: floa
             if hit_adverse(sl0):
                 ev.append(("stop", f"成交後同一根 K 線內就打到止損 {_fmt_price(sl0)}。"))
                 finish("loss", -1.0)
-            elif closed_beyond_inv:
+            elif closed_beyond_inv and INVALID_EXIT:
                 r = (close - entry) / risk * (1 if long_ else -1)
                 ev.append(("broken", f"成交後同一根收盤就越過失效價 {_fmt_price(inv)}，以收盤價出場（{r:+.2f}R）。"))
                 finish("invalid_exit", r)
@@ -992,7 +1027,7 @@ def _step_trade(t: dict[str, Any], ts: int, high: float, low: float, close: floa
         if hit_adverse(sl0):
             if hit_favor(tp1):
                 t["ambiguous"] = True  # 同根碰到止損與止盈，先後無法判斷
-            ev.append(("stop", f"打到止損 {_fmt_price(sl0)}" + ("（同根也碰到止盈，保守以止損計）" if hit_favor(tp1) else "") + "。"))
+            ev.append(("stop", f"打到止損 {_fmt_price(sl0)}" + ("（同根也碰到止盈、先後不明：先以止損計並標記待查）" if hit_favor(tp1) else "") + "。"))
             finish("loss", -1.0)
         elif hit_favor(tp1):
             if tp2 and 0 < TP1_CLOSE_PCT < 1:
@@ -1002,7 +1037,7 @@ def _step_trade(t: dict[str, Any], ts: int, high: float, low: float, close: floa
                 ev.append(("target", f"達到止盈 {_fmt_price(tp1)}。"))
                 t["tp1_ms"] = ts
                 finish("win", r1)
-        elif closed_beyond_inv:
+        elif closed_beyond_inv and INVALID_EXIT:
             r = (close - entry) / risk * (1 if long_ else -1)
             ev.append(("broken", f"已成交，但收盤{'跌破' if long_ else '突破'}失效價 {_fmt_price(inv)}，"
                                  f"策略失效，依規則以收盤價 {_fmt_price(close)} 出場（{r:+.2f}R）。"))
@@ -1113,7 +1148,7 @@ def monitor_active_signals(
             state.setdefault("results", []).append({
                 "symbol": sig["symbol"], "tf": sig["tf"], "pattern": sig.get("pattern"), "direction": sig["direction"],
                 "entry_type": sig["entry_type"], "score": sig.get("score"), "rr": sig.get("rr"), "htf": sig.get("htf"),
-                "conditional": bool(sig.get("conditional")), "filled": filled,
+                "conditional": bool(sig.get("conditional")), "filled": filled, "ambiguous": bool(sig.get("ambiguous")),
                 "outcome": sig.get("outcome", "timeout"), "status": sig.get("status"),
                 "r": round(sig.get("r", 0.0) - (fee_r if filled else 0.0), 3),
                 "bars_to_tp1": round((sig["tp1_ms"] - sig["triggered_ms"]) / tf_ms) if sig.get("tp1_ms") and sig.get("triggered_ms") else None,
@@ -1283,7 +1318,7 @@ def _push_signal(
         + f"• <b>大週期 {HTF_MAP.get(tf, '')}</b>：{HTF_TEXT.get(htf_trend, '')}\n"
         + f"• <b>{score_label}</b>：{score_value if score_value is not None else risk_score}/10"
         + (f"（{html.escape(risk_lvl)}）" if risk_lvl else "") + "\n"
-        + f"• <b>現價</b>：{_fmt_price(last_price)}（K 棒收盤 {close_dt:%m-%d %H:%M}）\n"
+        + f"• <b>現價</b>：{_fmt_price(last_price)}（已收盤 K 棒 {close_dt:%m-%d %H:%M}，{html.escape(str(df.attrs.get('source', EXCHANGE_ID)))}）\n"
         + f"• <b>進場方式</b>：{entry_type}"
         + (f"｜{cond_safe}" if cond_safe else "") + "\n"
         + f"• <b>{'觀察價' if entry_type == '條件掛單' else '入場'}</b> <code>{_fmt_price(entry_p)}</code> ｜ <b>止損</b> <code>{_fmt_price(sl_p)}</code> ｜ "
@@ -1620,24 +1655,61 @@ def plan_fib_trade(
     def ema_confluence(price: float) -> bool:
         return min(abs(price - ema20), abs(price - ema50)) <= tol * 2
 
-    # 「在點位上」：收盤離點位夠近，或最近 3 根的影線碰到點位後收回
     recent = seg.tail(3)
-    touch = float(recent["low"].min()) if long_ else float(recent["high"].max())
-    at_level = None
-    for r in (0.786, 0.618, 0.5, 0.382):
-        # 觸價（影線碰到）或收盤貼近點位，而且收盤必須回到點位「這一側」（剛好等於不算收回）
-        back = (last_close > at(r)) if long_ else (last_close < at(r))
-        near = abs(last_close - at(r)) <= tol or _between(touch, at(r), last_close)
-        if not (back and near):
-            continue
-        if r in (0.5, 0.382) and not ema_confluence(at(r)):
-            continue  # 淺回撤只有在和均線壓力/支撐重疊時才算
-        at_level = r
-        break
-    confirms = check_reversal(seg, long_, setup["a_bar"], setup["b_bar"]) if at_level is not None else []
-    if at_level is not None and ltf_check is not None and ltf_check():
-        confirms.append(f"小週期 CHoCH 轉{'多' if long_ else '空'}")
-    need = FIB_CONFIRM_MIN + (1 if at_level in (0.5, 0.382) else 0)
+    if FIB_CONFIRM_MODE == "next":
+        # ZEC 報告：A 未到價 → B 候選（當根最高價碰到點位、收盤收回點位這一側）→ C 下一根收盤跌破（做多：站上）候選 K 低（高）點才確認
+        cand, last = seg.iloc[-2], seg.iloc[-1]
+        hit = (lambda bar, lv: float(bar["low"]) <= lv) if long_ else (lambda bar, lv: float(bar["high"]) >= lv)
+        back = (lambda bar, lv: float(bar["close"]) > lv) if long_ else (lambda bar, lv: float(bar["close"]) < lv)
+        ext_w, brk_w = ("高", "站上") if long_ else ("低", "跌破")
+        at_level, confirms, status, reached = None, [], "", ""
+        for r in (0.786, 0.618, 0.5, 0.382):
+            lv_ = at(r)
+            if r in (0.5, 0.382) and not ema_confluence(lv_):
+                continue  # 淺回撤只有在和均線壓力/支撐重疊時才算
+            c_ext = float(cand["high"] if long_ else cand["low"])
+            if hit(cand, lv_) and back(cand, lv_):
+                follow = (last_close > c_ext) if long_ else (last_close < c_ext)
+                if follow:
+                    at_level = r
+                    confirms = [f"候選K觸價 {_fmt_price(lv_)} 後收回", f"下一根收盤{brk_w}候選K{ext_w}點 {_fmt_price(c_ext)}"]
+                    confirms += [c for c in check_reversal(seg, long_, setup["a_bar"], setup["b_bar"]) if c not in confirms]
+                    break
+                if not (hit(last, lv_) and back(last, lv_)):
+                    status = status or (f"{r:g}（{_fmt_price(lv_)}）候選過期：下一根收盤沒有{brk_w}候選K{ext_w}點 "
+                                        f"{_fmt_price(c_ext)}，回到觀察")
+            if hit(last, lv_) and back(last, lv_):
+                l_ext = float(last["high"] if long_ else last["low"])
+                status = (f"{r:g}（{_fmt_price(lv_)}）出現候選K（觸價後收回），等下一根收盤{brk_w} {_fmt_price(l_ext)} 才確認")
+                break
+            if hit(last, lv_) and r in (0.618, 0.786) and not reached:
+                # 到價但收盤沒有收回：不是候選；觀察位改看下一個更深的點位（0.786），由下面的觀察價流程處理
+                reached = f"已到 {r:g}（{_fmt_price(lv_)}）但收盤沒有收回，尚未確認、沒有候選"
+        if at_level is None and status:
+            return {"skip": status, "status": status}
+        if at_level is not None and ltf_check is not None and ltf_check():
+            confirms.append(f"小週期 CHoCH 轉{'多' if long_ else '空'}")
+        need = 0
+    else:
+        reached = ""
+        # 「在點位上」：收盤離點位夠近，或最近 3 根的影線碰到點位後收回
+        recent = seg.tail(3)
+        touch = float(recent["low"].min()) if long_ else float(recent["high"].max())
+        at_level = None
+        for r in (0.786, 0.618, 0.5, 0.382):
+            # 觸價（影線碰到）或收盤貼近點位，而且收盤必須回到點位「這一側」（剛好等於不算收回）
+            back = (last_close > at(r)) if long_ else (last_close < at(r))
+            near = abs(last_close - at(r)) <= tol or _between(touch, at(r), last_close)
+            if not (back and near):
+                continue
+            if r in (0.5, 0.382) and not ema_confluence(at(r)):
+                continue  # 淺回撤只有在和均線壓力/支撐重疊時才算
+            at_level = r
+            break
+        confirms = check_reversal(seg, long_, setup["a_bar"], setup["b_bar"]) if at_level is not None else []
+        if at_level is not None and ltf_check is not None and ltf_check():
+            confirms.append(f"小週期 CHoCH 轉{'多' if long_ else '空'}")
+        need = FIB_CONFIRM_MIN + (1 if at_level in (0.5, 0.382) else 0)
 
     if at_level is not None and len(confirms) >= need:
         # 確認是在收盤才成立 → 最早只能用「下一根開盤價」成交，不能回填點位價
@@ -1696,7 +1768,7 @@ def plan_fib_trade(
         "entry_r": entry_r, "cond": cond, "confirms": confirms, "scenarios": scenarios,
         "name": f"斐波那契 {entry_r:g} " + ("確認進場" if entry_type == "市價進場" else "觀察價"),
         "depth_now": d_now, "ext1272": tp2, "ext1618": at(-0.618), "struct": struct,
-        "bars": (bars_to_entry, bars_to_tp1, bars_to_tp2), "sl_basis": sl_basis,
+        "bars": (bars_to_entry, bars_to_tp1, bars_to_tp2), "sl_basis": sl_basis, "reached": reached,
     }
 
 
@@ -2061,9 +2133,15 @@ def analyze_fib(
         ep = _fmt_price(plan["entry"])
         cancel_txt = (f"觸價後 {tf} 收盤 {cmp_} {ep} 取消（剛好等於也取消）" if invalid_px is not None and abs(invalid_px - plan["entry"]) < 1e-9
                       else f"{tf} 收盤 {cmp_} {_fmt_price(invalid_px)}（{FIB_INVALID_LEVEL:g}）取消")
+        seg_ = setup["seg"]
+        far = float(seg_["low"].iloc[setup["b_bar"] + 1:].min()) if long_ else float(seg_["high"].iloc[setup["b_bar"] + 1:].max())
+        side_w, brk_w, ext_w = ("上方", "站上", "高") if long_ else ("下方", "跌破", "低")
+        confirm_txt = (f"當根收盤收回 {ep} {side_w}＝候選；下一根收盤{brk_w}候選K{ext_w}點＝訊號確認（沒有就候選過期、回到觀察）"
+                       if FIB_CONFIRM_MODE == "next" else f"{tf} 收盤收回 {ep} {side_w}＋反轉確認＝訊號")
         stop_def = (
-            f"• <b>觀察價規則</b>：盤中碰到 {ep}＝觸價（不成交）；{tf} 收盤收回 {ep} {'上方' if long_ else '下方'}＋反轉確認＝訊號；"
-            f"成交用下一根開盤價估算，開盤 {cmp_} {ep} 取消；{cancel_txt}；取消不影響已有持倉\n"
+            f"• <b>目前狀態</b>：{html.escape(plan.get('reached') or '未到價')}（這段{'回撤最低' if long_ else '反彈最高'} {_fmt_price(far)}）\n"
+            f"• <b>觀察價規則</b>：盤中碰到 {ep}＝到價（不成交）；{confirm_txt}；"
+            f"成交用確認後下一根開盤價估算，開盤 {cmp_} {ep} 取消；未成交時 {cancel_txt}，不記成止損；取消不影響已有持倉\n"
         )
     else:
         stop_def = (
@@ -2071,7 +2149,7 @@ def analyze_fib(
             f"<code>{_fmt_price(plan['stop_loss'])}</code>＝硬止損\n"
             if invalid_px is not None else ""
         )
-    stop_def += f"• <b>止損依據</b>：{plan['sl_basis']}；倉位依這個距離計算\n"
+    stop_def += f"• <b>止損依據</b>：{plan['sl_basis']}；成交後以最新成交價盤中觸及就算（不用等收盤）；倉位依這個距離計算\n"
     st_marks = structure_marks(setup)
     st_txt = structure_text(st_marks, long_)
     vr = vol_ratio(setup["seg"])
@@ -2129,6 +2207,9 @@ def analyze_fib(
         track_extra={"invalid_px": invalid_px, "be_px": be},
         swing_extra={"plan_entry": plan["entry"], "plan_rr": round(rr_now, 2)} if not is_entry else None,
         marks={**_chart_marks(setup, plan, invalid_px, is_entry), "structure": st_marks, "vol_ratio": vr,
+               "b_bar": setup["b_bar"], "tf": tf,
+               "bar_info": f"last bar closed {(df['dt'].iloc[-1] + timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW):%m-%d %H:%M}"
+                           f" · {df.attrs.get('source', EXCHANGE_ID)}",
                "info": _chart_info(tf, plan, invalid_px, is_entry, long_)},
     )
 
@@ -2139,7 +2220,8 @@ def _chart_info(tf: str, plan: dict[str, Any], invalid_px: float | None, is_entr
     sl = _fmt_price(plan["stop_loss"])
     if is_entry:
         return f"Entry {_fmt_price(plan['entry'])} (next open) | Exit: {tf} close {cmp_} {_fmt_price(invalid_px)} | SL {sl}"
-    return f"Watch {_fmt_price(plan['entry'])} | Cancel: {tf} close {cmp_} {_fmt_price(invalid_px)} | SL {sl}"
+    return (f"Watch {_fmt_price(plan['entry'])} ({'touched 0.618, no candidate' if plan.get('reached') else 'not reached'}) | Cancel if unfilled: {tf} close {cmp_} {_fmt_price(invalid_px)}"
+            f" | SL after fill {sl}")
 
 
 def _chart_marks(setup: dict[str, Any], plan: dict[str, Any], invalid_px: float | None, is_entry: bool) -> dict[str, Any]:
@@ -2152,9 +2234,7 @@ def _chart_marks(setup: dict[str, Any], plan: dict[str, Any], invalid_px: float 
     if is_entry and any("小結構" in c or "CHoCH" in c for c in plan.get("confirms") or []):
         prev3 = seg.iloc[-4:-1]
         choch = float(prev3["high"].max()) if long_ else float(prev3["low"].min())
-    cancel_px = None
-    if not is_entry and invalid_px is not None:
-        cancel_px = invalid_px + (-0.6 if long_ else 0.6) * setup["atr"]
+    cancel_px = invalid_px if (not is_entry and invalid_px is not None) else None  # 取消情境指向失效價（不是止損價）
     return {"zones": plan.get("zones", []), "bos": bos, "choch": choch, "confirm_bar": is_entry,
             "long": long_, "invalid": invalid_px, "entry_label": "Entry" if is_entry else "Watch", "cancel_px": cancel_px}
 
