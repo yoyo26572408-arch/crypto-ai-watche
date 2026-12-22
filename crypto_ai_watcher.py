@@ -38,6 +38,7 @@ TIMEFRAMES = os.getenv("TIMEFRAMES", "30m,1h,4h,1d").split(",")
 CANDLE_LIMIT = 200
 PLOT_BARS = 85
 MIN_AI_CONFIDENCE = int(os.getenv("MIN_AI_CONFIDENCE", "7"))
+AI_BT_WORKERS = int(os.getenv("AI_BT_WORKERS", "4"))  # AI 回測同時幾個請求
 STRATEGY = os.getenv("STRATEGY", "fib")  # fib=斐波那契（預設）；pattern=舊版型態辨識
 FIB_MIN_LEG_ATR = float(os.getenv("FIB_MIN_LEG_ATR", "4"))   # 波段至少要幾倍 ATR 才算數
 FIB_MAX_BARS_AFTER = int(os.getenv("FIB_MAX_BARS_AFTER", "40"))  # 波段高低點之後最多幾根 K 線內有效
@@ -3128,6 +3129,141 @@ def run(ignore_time_window: bool = False) -> None:
         send_telegram_text(full_text)
 
 
+# ==================== AI 回測（要 GEMINI_API_KEY，在 GitHub 上跑） ====================
+AI_BT_FIELDS = ("symbol", "tf", "signal_time", "mode", "direction", "trend", "rule_score", "ai_score", "entry", "stop_loss",
+                "take_profit", "filled", "outcome", "r", "mfe")
+
+
+def _collect_bt_signals(exchange: ccxt.Exchange, symbol: str, tf: str, bars: int) -> list[dict[str, Any]]:
+    """逐根往前走找訊號（只用當下已收盤資料），每個波段每種進場方式只取第一次，並模擬之後的結果（原版出場）"""
+    df = add_indicators(fetch_history(exchange, symbol, tf, bars + PLOT_BARS + 60)).reset_index(drop=True)
+    htf = HTF_MAP.get(tf)
+    hdf = add_indicators(fetch_history(exchange, symbol, htf, bars // 4 + 200)) if htf and HTF_FILTER != "off" else None
+    tf_ms = TF_MINUTES_MAP[tf] * 60_000
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for i in range(PLOT_BARS + 60, len(df) - 1):
+        window = df.iloc[: i + 1]
+        setup = find_fib_setup(window)
+        if not setup or "skip" in setup:
+            continue
+        close_ms = int(df["timestamp"].iloc[i]) + tf_ms
+        trend = _trend_at(hdf, close_ms, htf) if hdf is not None else "range"
+        d = setup["direction"]
+        if (HTF_FILTER == "against" and ((d == "long" and trend == "down") or (d == "short" and trend == "up"))) or (
+            HTF_FILTER == "align" and trend != ("up" if d == "long" else "down")
+        ):
+            continue
+        plan = plan_fib_trade(setup, window, next_open=float(df["open"].iloc[i + 1]))
+        if not plan or "skip" in plan:
+            continue
+        ok, _ = _validate_trade_plan(d, plan["entry"], plan["stop_loss"], plan["take_profit"],
+                                     float(df["close"].iloc[i]), setup["atr"], max_entry_atr=99)
+        if not ok:
+            continue
+        mode = "B" if plan["entry_type"] == "市價進場" else "A"
+        key = (mode, f"{setup['a']:.8g}>{setup['b']:.8g}")
+        if key in seen:
+            continue
+        seen.add(key)
+        t = {"direction": d, "entry_type": "回踩限價" if mode == "A" else "市價進場",
+             "entry": plan["entry"], "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"],
+             "take_profit2": plan["take_profit2"], "triggered": mode == "B", "triggered_ms": close_ms if mode == "B" else None,
+             "expire_ms": close_ms + plan["valid_bars"] * tf_ms, "invalid_px": setup["levels"].get(FIB_INVALID_LEVEL),
+             "be_px": be_price(plan["entry"], d == "long"), "outcome": "open"}
+        for j in range(i + 1, len(df)):
+            row = df.iloc[j]
+            _step_trade(t, int(row["timestamp"]), float(row["high"]), float(row["low"]), float(row["close"]))
+            if t.get("done"):
+                break
+        if not t.get("done"):
+            continue  # 還沒結束的不算
+        filled = bool(t.get("triggered"))
+        fee_r = 2 * FEE_PCT / 100 * t["entry"] / abs(t["entry"] - t["stop_loss"]) if filled else 0.0
+        out.append({"symbol": symbol, "tf": tf, "i": i, "df": df, "setup": setup, "plan": plan, "trend": trend, "mode": mode,
+                    "signal_time": datetime.fromtimestamp(close_ms / 1000, TZ_TW).strftime("%Y-%m-%d %H:%M"),
+                    "direction": d, "rule_score": score_fib(setup, plan, setup["seg"], trend, None)[0],
+                    "entry": plan["entry"], "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"],
+                    "filled": filled, "outcome": t.get("outcome"), "r": round(t.get("r", 0.0) - fee_r, 3),
+                    "mfe": round(t.get("mfe", 0.0), 2)})
+    print(f"[AI 回測] {symbol} {tf}：找到 {len(out)} 個已結束的訊號")
+    return out
+
+
+def _ai_score_signal(sig: dict[str, Any]) -> int | None:
+    setup, plan, window = sig["setup"], sig["plan"], sig["df"].iloc[: sig["i"] + 1]
+    fib_draw = {"levels": setup["levels"], "a_bar": setup["a_bar"], "b_bar": setup["b_bar"]}
+    b1, b2, b3 = plan["bars"]
+    proj = [pt for pt in [(b1, plan["entry"], "Entry" if sig["mode"] == "B" else "Watch"), (b1 + b2, plan["take_profit"], "TP1"),
+                          (b1 + b2 + b3, plan["take_profit2"], "TP2")] if pt[0] > 0]
+    try:
+        with _render_lock:
+            chart = render_chart_png(window, sig["symbol"], sig["tf"], entry=plan["entry"], stop_loss=plan["stop_loss"],
+                                     take_profit=plan["take_profit"], fib=fib_draw, dpi=CHART_DPI_AI,
+                                     take_profit2=plan["take_profit2"], projection=proj)
+        rv = fib_ai_review(sig["symbol"], sig["tf"], window, chart, setup, plan, sig["trend"])
+        return max(0, min(10, _to_int(rv.get("risk_score"), 0)))
+    except Exception as e:  # noqa: BLE001
+        print(f"[AI 回測] {sig['symbol']} {sig['tf']} {sig['signal_time']} AI 失敗：{_redact(str(e))[:120]}")
+        return None
+
+
+def _wr_line(name: str, rows: list[dict[str, Any]]) -> str:
+    f = [r for r in rows if r["filled"]]
+    if not f:
+        return f"• {name}：{len(rows)} 筆，沒有成交"
+    w = sum(r["r"] > 0 for r in f)
+    exp = sum(r["r"] for r in f) / len(f)
+    return f"• {name}：成交 {len(f)} 筆，勝率 {w / len(f):.0%}，平均每筆 {exp:+.2f}R，合計 {sum(r['r'] for r in f):+.1f}R"
+
+
+def run_backtest_ai(symbols: list[str], tfs: list[str], bars: int, samples: int, seed: int = 7) -> str:
+    """
+    抽樣歷史訊號 → 用「當時」的圖（只到訊號那根）請 AI 打分 → 依 AI 分數分組看勝率。
+    出場用原版規則（和 --backtest 相同）。AI 每筆都會呼叫一次，samples 控制總呼叫次數。
+    """
+    import random
+    exchange = getattr(ccxt, EXCHANGE_ID)({"enableRateLimit": True})
+    sigs: list[dict[str, Any]] = []
+    for sym in symbols:
+        for tf in tfs:
+            for k in range(3):
+                try:
+                    sigs += _collect_bt_signals(exchange, sym, tf, bars)
+                    break
+                except Exception as e:  # noqa: BLE001  交易所限流就等一下再試
+                    print(f"[AI 回測] {sym} {tf} 抓資料失敗（{str(e)[:80]}），20 秒後重試")
+                    time.sleep(20)
+            time.sleep(1)
+    random.Random(seed).shuffle(sigs)
+    pick = sigs[:samples]
+    print(f"[AI 回測] 共 {len(sigs)} 個訊號，抽 {len(pick)} 個給 AI 打分")
+    with ThreadPoolExecutor(max_workers=AI_BT_WORKERS) as pool:
+        scores = list(pool.map(_ai_score_signal, pick))
+    rows = []
+    for sg, sc in zip(pick, scores):
+        if sc is None:
+            continue
+        r = {k: sg.get(k) for k in AI_BT_FIELDS}
+        r["ai_score"] = sc
+        rows.append(r)
+    pd.DataFrame(rows, columns=list(AI_BT_FIELDS)).to_csv("backtest_ai.csv", index=False, encoding="utf-8-sig")
+    lines = [f"🤖 <b>AI 回測</b>（{len(rows)} 筆有 AI 分數；{'、'.join(s.split('/')[0] for s in symbols)}｜{'/'.join(tfs)}；原版出場、已扣手續費）"]
+    for mode, nm in (("B", "確認後進場（正式推播）"), ("A", "觀察價限價")):
+        mr = [r for r in rows if r["mode"] == mode]
+        if not mr:
+            continue
+        lines.append(f"\n<b>{nm}</b>")
+        lines.append(_wr_line("全部（不看 AI）", mr))
+        for lo in (6, 7, 8):
+            lines.append(_wr_line(f"AI ≥ {lo}", [r for r in mr if r["ai_score"] >= lo]))
+        lines.append(_wr_line("AI ≤ 5", [r for r in mr if r["ai_score"] <= 5]))
+        lines.append(_wr_line(f"AI ≥ {MIN_AI_CONFIDENCE} 且規則 ≥ {MIN_RULE_SCORE:g}（現在實際推播的門檻）",
+                              [r for r in mr if r["ai_score"] >= MIN_AI_CONFIDENCE and r["rule_score"] >= MIN_RULE_SCORE]))
+    lines.append("\n<i>AI 只看得到訊號那根為止的圖。樣本少於 30 筆的分組參考價值有限。明細在 backtest_ai.csv。</i>")
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Crypto AI Fibonacci Watcher")
     parser.add_argument("--test", action="store_true", help="忽略掃描時機限制，強制掃描一次")
@@ -3135,12 +3271,19 @@ if __name__ == "__main__":
     parser.add_argument("--symbol", default="ETH/USDT:USDT", help="回測幣種")
     parser.add_argument("--tf", default="1h", help="回測週期")
     parser.add_argument("--bars", type=int, default=3000, help="回測幾根 K 線")
+    parser.add_argument("--backtest-ai", action="store_true", help="AI 回測：抽樣歷史訊號給 AI 打分，看各分數段勝率（要 GEMINI_API_KEY）")
+    parser.add_argument("--symbols", default="", help="AI 回測幣種，逗號分隔（預設用 SYMBOLS）")
+    parser.add_argument("--tfs", default="30m,1h,4h", help="AI 回測週期，逗號分隔")
+    parser.add_argument("--samples", type=int, default=200, help="AI 回測抽幾筆（＝呼叫 AI 次數）")
     parser.add_argument("--events", action="store_true", help="把逐筆事件紀錄匯出成 events.csv（回放核對用）")
     args = parser.parse_args()
     if args.events:
         ev = load_state().get("events", [])
         pd.DataFrame(ev).to_csv("events.csv", index=False, encoding="utf-8-sig")
         print(f"已匯出 {len(ev)} 筆事件到 events.csv")
+    elif args.backtest_ai:
+        syms = [x.strip() for x in (args.symbols or ",".join(SYMBOLS)).split(",") if x.strip()]
+        print(re.sub(r"</?\w+>", "", run_backtest_ai(syms, [x.strip() for x in args.tfs.split(",") if x.strip()], args.bars, args.samples)))
     elif args.backtest:
         print(re.sub(r"</?\w+>", "", run_backtest(args.symbol, args.tf, args.bars)))
     else:
