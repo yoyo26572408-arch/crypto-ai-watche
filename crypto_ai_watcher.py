@@ -807,6 +807,251 @@ def stage2_score_risk_and_plan(
 
 
 # -------------------- Telegram --------------------
+# ==================== 手動交易紀錄（只記帳，不會向交易所下單） ====================
+TRADE_CMDS = ("/fill", "/fix", "/partial", "/close", "/cancel", "/status", "/history")
+TRADE_CMD_MAX_AGE_H = 24  # 交易回報指令最多處理多久以前的訊息（排程延遲也不會漏記）
+
+
+def _num(x: str) -> float | None:
+    v = _to_float(str(x).replace(",", ""))
+    return v if v is not None and np.isfinite(v) else None
+
+
+def journal_replay(sig: dict[str, Any], ops: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    從逐筆操作重算整筆紀錄（同一份操作永遠算出同一個結果 → 重啟、更正都不會算錯）
+    R 的分母＝回報均價到原止損的距離（移動止損也不改）；毛損益不含手續費與資金費。
+    """
+    sign = 1 if sig["direction"] == "long" else -1
+    j: dict[str, Any] = {"avg": None, "qty": None, "rem_frac": 1.0, "rem_qty": None, "usdt": 0.0, "r": 0.0,
+                         "status": "WATCH", "exits": []}
+    for op in ops:
+        kind = op["op"]
+        if kind in ("fill", "fix"):
+            j["avg"] = op["price"]
+            if kind == "fill" or op.get("qty") is not None:
+                j["qty"] = op.get("qty")
+            j["rem_qty"] = j["qty"] * j["rem_frac"] if j["qty"] is not None else None
+            j["status"] = "OPEN" if j["rem_frac"] > 1e-9 else "CLOSED"
+            # 更正均價後，之前的出場重新計算
+            j["usdt"], j["r"] = 0.0, 0.0
+            for ex in j["exits"]:
+                unit = abs(j["avg"] - sig["sl"]) or 1e-12
+                j["r"] += ex["frac"] * (ex["price"] - j["avg"]) * sign / unit
+                if j["qty"] is not None:
+                    j["usdt"] += ex["frac"] * j["qty"] * (ex["price"] - j["avg"]) * sign
+        elif kind in ("partial", "close"):
+            frac = j["rem_frac"] * (op["pct"] / 100 if kind == "partial" else 1.0)
+            unit = abs(j["avg"] - sig["sl"]) or 1e-12
+            j["r"] += frac * (op["price"] - j["avg"]) * sign / unit
+            if j["qty"] is not None:
+                j["usdt"] += frac * j["qty"] * (op["price"] - j["avg"]) * sign
+            j["exits"].append({"price": op["price"], "frac": frac, "ts": op["ts"]})
+            j["rem_frac"] -= frac
+            j["rem_qty"] = j["qty"] * j["rem_frac"] if j["qty"] is not None else None
+            if kind == "close" or j["rem_frac"] <= 1e-9:
+                j["rem_frac"], j["status"] = 0.0, "CLOSED"
+                j["rem_qty"] = 0.0 if j["qty"] is not None else None
+        elif kind == "cancel":
+            j["status"] = "CANCELLED"
+    return j
+
+
+def _sig_line(sig: dict[str, Any]) -> str:
+    when = datetime.fromtimestamp(sig["created"], TZ_TW).strftime("%m-%d %H:%M")
+    return (f"<b>{sig['code']}</b> · {html.escape(sig['symbol'].split(':')[0])} · {sig['tf']} "
+            f"{'多單' if sig['direction'] == 'long' else '空單'}（{when}）")
+
+
+def _qty_txt(q: float | None, coin: str) -> str:
+    return f"{q:g} {coin}" if q is not None else "未填數量"
+
+
+def _find_signal(state: dict[str, Any], msg: dict[str, Any], args: list[str]) -> tuple[str | None, list[str], str]:
+    """找出這次回報對應的「唯一一筆」訊號：回覆原訊息 > 訊號編號 > 幣名（同幣種多筆就請你選）"""
+    sigs = state.get("signals", {})
+    rep = (msg.get("reply_to_message") or {}).get("message_id")
+    if rep:
+        for code, s in sigs.items():
+            if rep in s.get("msg_ids", []):
+                return code, args, ""
+    if args and args[0].upper() in sigs:
+        return args[0].upper(), args[1:], ""
+    if args and _num(args[0]) is None:
+        coin = args[0].upper()
+        live = [c for c, s in sigs.items() if s["symbol"].split("/")[0].upper() == coin
+                and state.get("journal", {}).get(c, {}).get("status") not in ("CLOSED", "CANCELLED")
+                and time.time() - s["created"] < 7 * 86400]
+        if len(live) == 1:
+            return live[0], args[1:], ""
+        if not live:
+            return None, args, f"找不到 7 天內可回報的 {html.escape(coin)} 訊號，沒有記錄。可用 /status 查看。"
+        lst = "\n".join("• " + _sig_line(sigs[c]) for c in sorted(live))
+        return None, args, (f"{html.escape(coin)} 有 {len(live)} 筆訊號，<b>這次沒有記帳</b>。請直接回覆那則訊號，"
+                            f"或在指令裡寫編號，例如 <code>/fill {sorted(live)[0]} 645 2</code>：\n{lst}")
+    return None, args, "請直接回覆那則訊號訊息再輸入指令（或寫訊號編號）。"
+
+
+def _sync_tracking(state: dict[str, Any], sig: dict[str, Any], j: dict[str, Any]) -> None:
+    """手動紀錄同步到程式的追蹤：有成交價就用成交價；你平倉或取消後就停止提醒"""
+    for t in state.get("active", {}).values():
+        if t.get("code") != sig["code"] or t.get("done"):
+            continue
+        if j["avg"] is not None and j["status"] == "OPEN":
+            long_ = t["direction"] == "long"
+            t.setdefault("entry_estimate", t["entry"])
+            t.update(avg_fill_price=j["avg"], entry=j["avg"], be_px=be_price(j["avg"], long_), triggered=True,
+                     status="ACTIVE", conditional=False)
+            t.setdefault("triggered_ms", int(time.time() * 1000))
+        elif j["status"] == "CLOSED":
+            t.update(done=True, outcome="manual_close", r=j["r"], status="CLOSED")
+        elif j["status"] == "CANCELLED":
+            t.update(done=True, outcome="user_cancel", r=0.0, status="CANCELLED", triggered=False)
+
+
+def handle_trade_command(state: dict[str, Any], msg: dict[str, Any], update_id: int) -> str:
+    """處理 /fill /fix /partial /close /cancel /status /history，回傳要回覆的文字"""
+    parts = (msg.get("text") or "").strip().split()
+    cmd = parts[0].lower().split("@")[0]
+    args = parts[1:]
+    sigs = state.setdefault("signals", {})
+    journal = state.setdefault("journal", {})
+    if cmd == "/status":
+        rows = []
+        for code, jj in sorted(journal.items()):
+            if jj.get("status") != "OPEN":
+                continue
+            s = sigs.get(code)
+            if not s:
+                continue
+            j = journal_replay(s, jj["ops"])
+            coin = s["symbol"].split("/")[0]
+            rem = _qty_txt(j["rem_qty"], coin) if j["qty"] is not None else f"{j['rem_frac']:.0%}"
+            rows.append(f"• {_sig_line(s)}\n  均價 {_fmt_price(j['avg'])}｜剩餘 {rem}｜已實現 "
+                        + (f"{j['usdt']:+,.2f} USDT／" if j["qty"] is not None else "") + f"{j['r']:+.2f}R"
+                        + f"｜更新 {datetime.fromtimestamp(jj['updated'], TZ_TW):%m-%d %H:%M}")
+        return "📒 <b>持倉紀錄（手動回報資料）</b>\n" + ("\n".join(rows) if rows else "目前沒有回報中的部位。")
+    if cmd == "/history":
+        done = [(c, jj) for c, jj in journal.items() if jj.get("status") in ("CLOSED", "CANCELLED") and c in sigs]
+        done.sort(key=lambda x: x[1]["updated"], reverse=True)
+        closed = [journal_replay(sigs[c], jj["ops"]) for c, jj in done if jj["status"] == "CLOSED"]
+        rows = []
+        for c, jj in done[:15]:
+            if jj["status"] == "CANCELLED":
+                rows.append(f"• {_sig_line(sigs[c])}：取消（沒進場，不算虧損）")
+                continue
+            j = journal_replay(sigs[c], jj["ops"])
+            ex = "、".join(f"{_fmt_price(e['price'])}×{e['frac']:.0%}" for e in j["exits"])
+            rows.append(f"• {_sig_line(sigs[c])}：均價 {_fmt_price(j['avg'])} → {ex}｜"
+                        + (f"{j['usdt']:+,.2f} USDT／" if j["qty"] is not None else "") + f"{j['r']:+.2f}R")
+        tot_r = sum(j["r"] for j in closed)
+        n_cancel = sum(1 for _, jj in done if jj["status"] == "CANCELLED")
+        return (f"📚 <b>歷史紀錄（手動回報，毛損益不含手續費）</b>\n結案 {len(closed)} 筆，合計 {tot_r:+.2f}R；"
+                f"取消 {n_cancel} 筆（不算停損）\n" + ("\n".join(rows) if rows else "還沒有結案的紀錄。"))
+
+    code, args, err = _find_signal(state, msg, args)
+    if not code:
+        return err
+    s = sigs[code]
+    coin = s["symbol"].split("/")[0]
+    jj = journal.setdefault(code, {"ops": [], "status": "WATCH", "updated": time.time()})
+    j = journal_replay(s, jj["ops"])
+    head = f"{_sig_line(s)}｜手動紀錄\n"
+    nums = [_num(a) for a in args]
+    if any(v is None for v in nums):
+        return head + "看不懂數字，請確認格式（價格、數量、百分比都要是正數）。"
+    if any(v <= 0 for v in nums):
+        return head + "價格、數量、百分比都必須大於 0，這次沒有記帳。"
+    if j["status"] in ("CLOSED", "CANCELLED") and cmd != "/fix":
+        return head + f"這筆已經{'結案' if j['status'] == 'CLOSED' else '取消'}，沒有任何變更。"
+    sign = 1 if s["direction"] == "long" else -1
+    op: dict[str, Any] = {"ts": time.time(), "update_id": update_id, "user": (msg.get("from") or {}).get("id")}
+    if cmd in ("/fill", "/fix"):
+        if not nums:
+            return head + f"格式：<code>{cmd} 均價 [數量]</code>，例如 <code>{cmd} 645 2</code>"
+        px, qty = nums[0], (nums[1] if len(nums) > 1 else None)
+        if (px - s["sl"]) * sign <= 0:
+            return head + f"均價 {_fmt_price(px)} 在止損 {_fmt_price(s['sl'])} 的另一側，請確認，這次沒有記帳。"
+        if cmd == "/fill" and j["avg"] is not None:
+            if abs(j["avg"] - px) < 1e-12 and (qty is None or qty == j["qty"]):
+                return head + "同樣的成交已經記過了，沒有重複入帳。"
+            return (head + f"已經有成交紀錄（均價 {_fmt_price(j['avg'])}，{_qty_txt(j['qty'], coin)}），不會直接覆寫。"
+                    f"要更正請用 <code>/fix 均價 [數量]</code>（會保留舊紀錄）。")
+        if cmd == "/fix" and j["avg"] is None:
+            return head + "還沒有成交紀錄，請用 /fill。"
+        op.update(op=cmd[1:], price=px, qty=qty)
+    elif cmd == "/partial":
+        if j["avg"] is None:
+            return head + "還沒有成交紀錄，請先 /fill 均價 數量。"
+        if len(nums) < 2 or not 0 < nums[1] < 100:
+            return head + "格式：<code>/partial 出場價 百分比</code>，百分比要大於 0、小於 100（全平請用 /close）。"
+        op.update(op="partial", price=nums[0], pct=nums[1])
+    elif cmd == "/close":
+        if j["avg"] is None:
+            return head + "還沒有成交紀錄，沒有部位可以平。沒進場想停止觀察請用 /cancel。"
+        if not nums:
+            return head + "格式：<code>/close 出場價</code>"
+        op.update(op="close", price=nums[0])
+    elif cmd == "/cancel":
+        if j["avg"] is not None:
+            return head + "這筆已經有部位，不能用取消代替平倉，請用 /close 或 /partial，紀錄維持不變。"
+        op.update(op="cancel")
+    else:
+        return head + "不認得的指令。"
+    before = j
+    jj["ops"].append(op)
+    jj["updated"] = op["ts"]
+    j = journal_replay(s, jj["ops"])
+    jj["status"] = j["status"]
+    _sync_tracking(state, s, j)
+    log_event(state, s["symbol"], s["tf"], int(op["ts"] * 1000), f"manual:{op['op']}",
+              " ".join(parts[1:])[:80], s.get("sig_id", ""))
+    if op["op"] in ("fill", "fix"):
+        unit = abs(j["avg"] - s["sl"])
+        r1 = (s["tp1"] - j["avg"]) * sign / unit
+        r2 = (s["tp2"] - j["avg"]) * sign / unit if s.get("tp2") else None
+        lev = s.get("lev") or 1
+        be = be_price(j["avg"], sign > 0)
+        txt = (f"{'✅ 記入成交' if op['op'] == 'fill' else '✏️ 已更正（舊紀錄保留）'}：均價 <code>{_fmt_price(j['avg'])}</code>，"
+               f"{_qty_txt(j['qty'], coin)}（試算是 {_fmt_price(s['estimate'])}）\n"
+               f"每 1 {coin} 初始風險 {_fmt_price(unit)}（止損 {_fmt_price(s['sl'])}）"
+               + (f"，整筆 1R＝{unit * j['qty']:,.2f} USDT" if j["qty"] else "") + "\n"
+               f"全數 TP1 {r1:.2f}R" + (f"｜全數 TP2 {r2:.2f}R｜各平一半 {0.5 * r1 + 0.5 * r2:.2f}R" if r2 else "")
+               + f"\n保本價 {_fmt_price(be)}；若用 {lev}x 逐倉，打損約虧這筆保證金 {unit / j['avg'] * lev * 100:.2f}%")
+        if before["exits"] and op["op"] == "fix":
+            txt += f"\n先前的分批出場已用新均價重算：已實現 {j['r']:+.2f}R"
+        return head + txt
+    if op["op"] in ("partial", "close"):
+        last = j["exits"][-1]
+        q = (last["frac"] * j["qty"]) if j["qty"] is not None else None
+        gain = (last["price"] - j["avg"]) * sign * (q if q is not None else 1)
+        rem = _qty_txt(j["rem_qty"], coin) if j["qty"] is not None else f"{j['rem_frac']:.0%}"
+        txt = (f"本次以 {_fmt_price(last['price'])} 平掉 "
+               + (f"{q:g} {coin}，毛利 {gain:+,.2f} USDT" if q is not None else f"原部位的 {last['frac']:.0%}（沒填數量，只算 R）")
+               + f"｜剩餘 {rem}\n累計 " + (f"{j['usdt']:+,.2f} USDT／" if j["qty"] is not None else "") + f"{j['r']:+.2f}R（毛，未扣費）")
+        if j["status"] == "CLOSED":
+            txt += "\n🏁 已結案，之後不再追蹤這筆。"
+        return head + txt
+    return head + "已取消這筆觀察（沒進場，不算停損），之後不再追蹤。"
+
+
+def flush_outbox(state: dict[str, Any]) -> None:
+    """記帳先存檔，回覆另外排隊：回覆失敗只重試回覆，不會重複記帳"""
+    box = state.setdefault("outbox", [])
+    while box:
+        item = box[0]
+        try:
+            send_telegram_text(item["text"], reply_to=item.get("reply_to"))
+        except Exception as exc:
+            item["tries"] = item.get("tries", 0) + 1
+            print(f"[回覆失敗，下次再送] {_redact(str(exc))[:100]}")
+            if item["tries"] >= 5:
+                box.pop(0)
+            break
+        box.pop(0)
+    save_state(state)
+
+
 def check_telegram_check_command(state: dict[str, Any]) -> str | None:
     """讀取 /check 指令；只認指定 chat、只認近期訊息；offset 存在狀態檔，不會重覆觸發"""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -820,70 +1065,39 @@ def check_telegram_check_command(state: dict[str, Any]) -> str | None:
         resp.raise_for_status()
         updates = resp.json().get("result", [])
         if not updates:
+            flush_outbox(state)  # 上次沒送出的回覆
             return None
 
         trigger_msg = None
-        fills: list[str] = []
         now = time.time()
+        done_ids = state.setdefault("processed_updates", [])
         for u in updates:
+            if u["update_id"] in done_ids:  # Telegram 重送同一個更新 → 不再處理
+                continue
+            done_ids.append(u["update_id"])
             msg = u.get("message") or {}
             if str(msg.get("chat", {}).get("id", "")) != str(TELEGRAM_CHAT_ID):
                 continue
-            if now - float(msg.get("date", 0)) > CHECK_MAX_AGE_MIN * 60:
-                continue
             text = (msg.get("text") or "").strip()
-            if text.lower().split("@")[0].startswith(("/check", "/stats")):
+            cmd = text.lower().split()[0].split("@")[0] if text else ""
+            age = now - float(msg.get("date", 0))
+            if cmd in ("/check", "/stats") and age <= CHECK_MAX_AGE_MIN * 60:
                 trigger_msg = text
-            elif text.lower().startswith("/fill"):
-                fills.append(text)
-
+            elif cmd in TRADE_CMDS and age <= TRADE_CMD_MAX_AGE_H * 3600:
+                try:
+                    reply = handle_trade_command(state, msg, u["update_id"])
+                except Exception as exc:
+                    reply = f"這個指令處理失敗，沒有記帳：{html.escape(str(exc)[:80])}"
+                print(f"[手動紀錄] {text} → {re.sub(r'<[^>]+>', '', reply)[:120]}")
+                state.setdefault("outbox", []).append({"text": reply, "reply_to": msg.get("message_id")})
+        state["processed_updates"] = done_ids[-500:]
         state["tg_offset"] = max(u["update_id"] for u in updates) + 1
-        for f in fills:
-            reply = apply_fill(state, f)
-            print(f"[成交回報] {f} → {re.sub(r'<[^>]+>', '', reply)[:120]}")
-            try:
-                send_telegram_text(reply)
-            except Exception as exc:
-                print(f"[成交回報回覆失敗] {_redact(str(exc))}")
-        save_state(state)
+        save_state(state)  # 先把記帳存檔，再送回覆
+        flush_outbox(state)
         return trigger_msg
     except Exception as exc:
         print(f"[Telegram 收訊檢查失敗] {_redact(str(exc))}")
         return None
-
-
-def apply_fill(state: dict[str, Any], text: str) -> str:
-    """
-    /fill 幣 [週期] 成交均價：你回報實際成交價 → 追蹤改用成交均價（重算 1R、保本價、報酬）。
-    沒有回報前，程式只記「試算入場價」，不會假設你已經成交。
-    """
-    parts = text.split()
-    nums = [p for p in parts[1:] if _to_float(p.replace(",", "")) is not None]
-    words = [p for p in parts[1:] if p not in nums]
-    if not nums or not words:
-        return "格式：<code>/fill ZEC 645.2</code>（可加週期：<code>/fill ZEC 30m 645.2</code>）"
-    px = float(nums[-1].replace(",", ""))
-    coin = words[0].upper()
-    tf = words[1] if len(words) > 1 else None
-    cands = [(k, v) for k, v in state.get("active", {}).items()
-             if v["symbol"].split("/")[0].upper() == coin and (tf is None or v["tf"] == tf) and not v.get("done")]
-    if not cands:
-        return f"找不到追蹤中的 {html.escape(coin)}{' ' + html.escape(tf) if tf else ''} 訊號，沒有記錄。"
-    k, sig = max(cands, key=lambda kv: kv[1].get("sent_ts", 0))
-    long_ = sig["direction"] == "long"
-    if (px <= sig["stop_loss"]) if long_ else (px >= sig["stop_loss"]):
-        return f"成交價 {_fmt_price(px)} 已經在止損 {_fmt_price(sig['stop_loss'])} 的另一側，請確認價格。"
-    sig.setdefault("entry_estimate", sig["entry"])
-    sig.update(avg_fill_price=px, entry=px, be_px=be_price(px, long_), triggered=True, status="ACTIVE", conditional=False)
-    sig.setdefault("triggered_ms", int(time.time() * 1000))
-    risk = abs(px - sig["stop_loss"])
-    r1 = abs(sig["take_profit"] - px) / risk
-    lev = sig.get("lev", 1)
-    log_event(state, sig["symbol"], sig["tf"], int(time.time() * 1000), "fill", f"成交均價 {px}", sig.get("sig_id", ""))
-    return (f"✅ 已記錄 <b>{html.escape(sig['symbol'])} ({sig['tf']})</b> 成交均價 <code>{_fmt_price(px)}</code>"
-            f"（試算是 {_fmt_price(sig['entry_estimate'])}）\n"
-            f"1R＝{_fmt_price(risk)}（止損 {_fmt_price(sig['stop_loss'])}），TP1 {r1:.2f}R，保本價改為 <code>{_fmt_price(sig['be_px'])}</code>\n"
-            f"若用 {lev}x 逐倉，打損約虧這筆保證金 {risk / px * lev * 100:.0f}%。之後的追蹤、套保檢查都用這個價格。")
 
 
 def _tg_post(method: str, **kwargs: Any) -> dict[str, Any]:
@@ -1607,6 +1821,13 @@ def _push_signal(
     dir_label = "🟢 做多 LONG" if direction == "long" else "🔴 做空 SHORT"
     is_high = risk_score >= HIGH_SCORE
 
+    with _state_lock:  # 訊號編號（例 ZEC31）：同一波段的觀察和確認共用一個編號，方便回報
+        code = (swing_extra or {}).get("code") or ""
+        if not code:
+            state["sig_seq"] = state.get("sig_seq", 0) + 1
+            code = f"{symbol.split('/')[0].upper()}{state['sig_seq']}"
+    if title_override:
+        title_override = title_override.replace("</b>\n", f"｜{code}</b>\n", 1)
     short_id = f"{STRATEGY_VERSION}·{datetime.fromtimestamp(bar_close_ms / 1000, TZ_TW):%m%d-%H%M}·{stage}"
     if marks is not None:  # 圖和文字用同一份訊號資料：圖上也印同一個 ID
         marks = {**marks, "bar_info": (marks.get("bar_info", "") + f" · ID {short_id}").strip(" ·")}
@@ -1656,7 +1877,16 @@ def _push_signal(
                   f"{pattern_name} {direction} 入場 {_fmt_price(entry_p)} 止損 {_fmt_price(sl_p)} 止盈 {_fmt_price(tp_p)}", sig_id)
         state["sent"][key] = {"pattern": pattern_name, "direction": direction, "entry": entry_p, "ts": now_ts}
         if swing_id:  # 同一波段：條件掛單推一次、確認進場再推一次
-            state.setdefault("fib_swings", {})[key] = {"id": swing_id, "stage": stage, "msg_id": msg_id, **(swing_extra or {})}
+            state.setdefault("fib_swings", {})[key] = {"id": swing_id, "stage": stage, "msg_id": msg_id, **(swing_extra or {}),
+                                                       "code": code}
+        reg = state.setdefault("signals", {}).setdefault(code, {
+            "code": code, "symbol": symbol, "tf": tf, "direction": direction, "created": now_ts, "msg_ids": []})
+        reg.update(watch=entry_p if entry_type == "條件掛單" else reg.get("watch"), estimate=entry_p, sl=sl_p, tp1=tp_p,
+                   tp2=tp2_p, lev=lev, sig_id=sig_id)
+        if msg_id:
+            reg["msg_ids"].append(msg_id)
+        state["signals"] = {c: v for c, v in state["signals"].items()
+                            if now_ts - v["created"] < 30 * 86400 or state.get("journal", {}).get(c, {}).get("status") == "OPEN"}
         if stage == "entered":  # 確認進場後，舊的條件掛單就不用再追蹤
             for sid in [k for k, v in state["active"].items() if v.get("sent_key") == key and v.get("conditional")]:
                 state["active"].pop(sid, None)
@@ -1681,7 +1911,7 @@ def _push_signal(
             "score": score_value if score_value is not None else risk_score, "rr": round(rr, 2), "htf": htf_trend,
             "take_profit2": tp2_p,
             "conditional": entry_type == "條件掛單",  # 條件掛單不算進勝率統計
-            "status": "ACTIVE" if entry_type == "市價進場" else "WAITING", "sig_id": sig_id,
+            "status": "ACTIVE" if entry_type == "市價進場" else "WAITING", "sig_id": sig_id, "code": code,
             **(track_extra or {}),
         }
         save_state(state)
@@ -2563,7 +2793,7 @@ def analyze_fib(
         summ = (f"{px_line}\n"
                 f"試算入場 <code>{ep}</code>（下一根開盤價，不是你的成交價）\n"
                 f"止損 <code>{slp}</code>｜TP1 <code>{tp1p}</code>（{r1_:.2f}R）｜TP2 <code>{tp2p}</code>\n"
-                f"已進場請回覆 <code>/fill {html.escape(coin)} 成交均價</code>，我會用實際價重算保本與報酬\n"
+                f"已進場請直接回覆這則：<code>/fill 均價 數量</code>，我會用實際價重算保本與報酬\n"
                 f"有效至 {expire_dt:%m/%d %H:%M}（UTC+8），過了不再新進場\n")
     return _push_signal(
         state, out, symbol, tf, df,
@@ -2579,8 +2809,8 @@ def analyze_fib(
         track_extra={"invalid_px": invalid_px, "be_px": be, "fib": {f"{r:g}": px for r, px in lv.items()},
                      "a_ms": int(setup["seg"]["timestamp"].iloc[setup["a_bar"]]),
                      "b_ms": int(setup["seg"]["timestamp"].iloc[setup["b_bar"]])},
-        swing_extra={"plan_entry": plan["entry"], "plan_rr": round(rr_now, 2), "expire_ms": int(expire_dt.timestamp() * 1000)}
-        if not is_entry else None,
+        swing_extra=({"plan_entry": plan["entry"], "plan_rr": round(rr_now, 2), "expire_ms": int(expire_dt.timestamp() * 1000)}
+                     if not is_entry else {"code": (prev or {}).get("code", "")} if same_swing else None),
         title_override=head_title, summary_lines=summ,
         marks={**_chart_marks(setup, plan, invalid_px, is_entry), "structure": st_marks, "vol_ratio": vr,
                "b_bar": setup["b_bar"], "tf": tf,
