@@ -3186,7 +3186,7 @@ def _collect_bt_signals(exchange: ccxt.Exchange, symbol: str, tf: str, bars: int
                     "entry": plan["entry"], "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"],
                     "filled": filled, "outcome": t.get("outcome"), "r": round(t.get("r", 0.0) - fee_r, 3),
                     "mfe": round(t.get("mfe", 0.0), 2)})
-    print(f"[AI 回測] {symbol} {tf}：找到 {len(out)} 個已結束的訊號")
+    print(f"[AI 回測] {symbol} {tf}：找到 {len(out)} 個已結束的訊號", flush=True)
     return out
 
 
@@ -3223,23 +3223,36 @@ def run_backtest_ai(symbols: list[str], tfs: list[str], bars: int, samples: int,
     出場用原版規則（和 --backtest 相同）。AI 每筆都會呼叫一次，samples 控制總呼叫次數。
     """
     import random
-    exchange = getattr(ccxt, EXCHANGE_ID)({"enableRateLimit": True})
+    if not GEMINI_API_KEY:
+        raise SystemExit("❌ 沒有讀到 GEMINI_API_KEY：請到 GitHub 專案 Settings → Secrets and variables → Actions 確認名稱完全一樣")
+    exs = [getattr(ccxt, x)({"enableRateLimit": True}) for x in (EXCHANGE_ID, FALLBACK_EXCHANGE_ID) if x and hasattr(ccxt, x)]
     sigs: list[dict[str, Any]] = []
+    fails = []
+    print(f"[AI 回測] 開始：{symbols} × {tfs}，每組 {bars} 根，抽 {samples} 筆", flush=True)
     for sym in symbols:
         for tf in tfs:
-            for k in range(3):
+            got = False
+            for k in range(4):  # 主交易所試 2 次、備援試 2 次
+                ex = exs[min(k // 2, len(exs) - 1)]
                 try:
-                    sigs += _collect_bt_signals(exchange, sym, tf, bars)
+                    sigs += _collect_bt_signals(ex, sym, tf, bars)
+                    got = True
                     break
-                except Exception as e:  # noqa: BLE001  交易所限流就等一下再試
-                    print(f"[AI 回測] {sym} {tf} 抓資料失敗（{str(e)[:80]}），20 秒後重試")
-                    time.sleep(20)
+                except Exception as e:  # noqa: BLE001  交易所限流或擋 IP 就等一下／換備援
+                    print(f"[AI 回測] {sym} {tf} 用 {ex.id} 抓資料失敗（{type(e).__name__}: {str(e)[:120]}），10 秒後重試", flush=True)
+                    time.sleep(10)
+            if not got:
+                fails.append(f"{sym} {tf}")
             time.sleep(1)
+    if not sigs:
+        raise SystemExit(f"❌ 一個訊號都沒抓到（失敗：{'、'.join(fails) or '無'}）。請把這次執行的完整紀錄傳給我。")
     random.Random(seed).shuffle(sigs)
     pick = sigs[:samples]
-    print(f"[AI 回測] 共 {len(sigs)} 個訊號，抽 {len(pick)} 個給 AI 打分")
+    print(f"[AI 回測] 共 {len(sigs)} 個訊號，抽 {len(pick)} 個給 AI 打分", flush=True)
     with ThreadPoolExecutor(max_workers=AI_BT_WORKERS) as pool:
         scores = list(pool.map(_ai_score_signal, pick))
+    if pick and not any(sc is not None for sc in scores):
+        raise SystemExit("❌ AI 全部打分失敗（多半是 Gemini 金鑰或額度問題），請看上面的錯誤訊息")
     rows = []
     for sg, sc in zip(pick, scores):
         if sc is None:
