@@ -20,6 +20,9 @@ jobs:
   backtest-ai:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      PYTHONUNBUFFERED: "1"   # 訊息即時印出，當掉也看得到
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -27,16 +30,33 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Run AI backtest
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - name: 檢查版本和金鑰
+        shell: bash
         run: |
+          set -eo pipefail
+          if ! grep -q "def run_backtest_ai" crypto_ai_watcher.py; then
+            echo "::error::crypto_ai_watcher.py 是舊版（沒有 AI 回測功能），請重新上傳最新的檔案"; exit 1
+          fi
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::沒有讀到 GEMINI_API_KEY，請確認 Settings → Secrets and variables → Actions 裡的名稱完全一樣"; exit 1
+          fi
+          echo "版本和金鑰都 OK"
+      - name: Run AI backtest
+        shell: bash
+        run: |
+          set -o pipefail
           python crypto_ai_watcher.py --backtest-ai --symbols "${{ inputs.symbols }}" --tfs "${{ inputs.tfs }}" \
-            --bars "${{ inputs.bars }}" --samples "${{ inputs.samples }}" | tee backtest_ai.txt
-          echo '```' >> "$GITHUB_STEP_SUMMARY"; sed -n '/AI 回測（/,$p' backtest_ai.txt >> "$GITHUB_STEP_SUMMARY"; echo '```' >> "$GITHUB_STEP_SUMMARY"
+            --bars "${{ inputs.bars }}" --samples "${{ inputs.samples }}" 2>&1 | tee backtest_ai.txt
+      - name: 結果摘要
+        if: always()
+        shell: bash
+        run: |
+          { echo '```'; if grep -q "AI 回測（" backtest_ai.txt 2>/dev/null; then sed -n '/AI 回測（/,$p' backtest_ai.txt; else tail -n 40 backtest_ai.txt 2>/dev/null; fi; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: backtest-ai
           path: |
             backtest_ai.csv
             backtest_ai.txt
+          if-no-files-found: warn
