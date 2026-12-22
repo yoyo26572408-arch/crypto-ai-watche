@@ -1,0 +1,42 @@
+name: crypto-backtest-ai
+
+on:
+  workflow_dispatch:   # 到 Actions 頁面選 crypto-backtest-ai → Run workflow
+    inputs:
+      symbols:
+        description: "幣種，逗號分隔"
+        default: "BTC/USDT:USDT,ETH/USDT:USDT,SOL/USDT:USDT,SUI/USDT:USDT,ZEC/USDT:USDT"
+      tfs:
+        description: "週期，逗號分隔"
+        default: "30m,1h,4h"
+      bars:
+        description: "每組回測幾根 K 線"
+        default: "3000"
+      samples:
+        description: "抽幾筆給 AI 打分（＝呼叫 Gemini 次數）"
+        default: "200"
+
+jobs:
+  backtest-ai:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run AI backtest
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python crypto_ai_watcher.py --backtest-ai --symbols "${{ inputs.symbols }}" --tfs "${{ inputs.tfs }}" \
+            --bars "${{ inputs.bars }}" --samples "${{ inputs.samples }}" | tee backtest_ai.txt
+          echo '```' >> "$GITHUB_STEP_SUMMARY"; sed -n '/AI 回測（/,$p' backtest_ai.txt >> "$GITHUB_STEP_SUMMARY"; echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backtest-ai
+          path: |
+            backtest_ai.csv
+            backtest_ai.txt
