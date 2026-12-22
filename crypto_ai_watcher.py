@@ -46,7 +46,7 @@ FIB_AT_LEVEL_ATR = float(os.getenv("FIB_AT_LEVEL_ATR", "0.3"))  # 現價離 0.61
 FIB_CONFIRM_MIN = int(os.getenv("FIB_CONFIRM_MIN", "1"))     # 到點位後至少要幾個反轉確認才叫你進場
 FIB_SL_ATR = float(os.getenv("FIB_SL_ATR", "0.5"))           # 止損放在結構高/低點外側幾倍 ATR
 FIB_INVALID_LEVEL = float(os.getenv("FIB_INVALID_LEVEL", "0.786"))  # 收盤超過（或剛好等於）這個回撤位＝構想失效
-STRATEGY_VERSION = "fib-v12"  # 寫進訊號編號與事件紀錄；同一商品＋週期＋收盤時間＋版本只處理一次
+STRATEGY_VERSION = "fib-v13"  # 寫進訊號編號與事件紀錄；同一商品＋週期＋收盤時間＋版本只處理一次
 def _parse_steps(txt: str) -> list[tuple[float, float]]:
     out = []
     for part in txt.replace(" ", "").split(","):
@@ -101,7 +101,8 @@ MIN_RR = float(os.getenv("MIN_RR", "1.5"))                            # 最低�
 MAX_ENTRY_ATR = float(os.getenv("MAX_ENTRY_ATR", "1.5"))              # 進場點離現價最多幾倍 ATR
 HISTORY_FILE = Path(os.getenv("HISTORY_FILE", "state/sent_history.json"))
 CHECK_MAX_AGE_MIN = int(os.getenv("CHECK_MAX_AGE_MIN", "120"))        # 太舊的 /check 指令不理
-MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))                      # 同時分析幾組；遇到 429 限流就調低
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
+FETCH_WORKERS = int(os.getenv("FETCH_WORKERS", "6"))                  # 同時抓幾組 K 線（遇到 429 限流就調低）                      # 同時分析幾組；遇到 429 限流就調低
 CHART_DPI_AI = int(os.getenv("CHART_DPI_AI", "90"))                   # 給 AI 看的圖解析度，越小越快
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -269,6 +270,7 @@ def _ohlcv_to_df(ohlcv: list, timeframe: str) -> pd.DataFrame:
             nxt = float(df["open"].iloc[-1])
             df = df.iloc[:-1].reset_index(drop=True)
             df.attrs["next_open"] = nxt  # 下一根（尚未收盤）的開盤價＝確認後最早可成交的價格
+            df.attrs["live"] = float(ohlcv[-1][4])  # 即時價（還沒收盤那根的最新價）
             return df
     return df.reset_index(drop=True)
 
@@ -821,6 +823,7 @@ def check_telegram_check_command(state: dict[str, Any]) -> str | None:
             return None
 
         trigger_msg = None
+        fills: list[str] = []
         now = time.time()
         for u in updates:
             msg = u.get("message") or {}
@@ -831,13 +834,56 @@ def check_telegram_check_command(state: dict[str, Any]) -> str | None:
             text = (msg.get("text") or "").strip()
             if text.lower().split("@")[0].startswith(("/check", "/stats")):
                 trigger_msg = text
+            elif text.lower().startswith("/fill"):
+                fills.append(text)
 
         state["tg_offset"] = max(u["update_id"] for u in updates) + 1
+        for f in fills:
+            reply = apply_fill(state, f)
+            print(f"[成交回報] {f} → {re.sub(r'<[^>]+>', '', reply)[:120]}")
+            try:
+                send_telegram_text(reply)
+            except Exception as exc:
+                print(f"[成交回報回覆失敗] {_redact(str(exc))}")
         save_state(state)
         return trigger_msg
     except Exception as exc:
         print(f"[Telegram 收訊檢查失敗] {_redact(str(exc))}")
         return None
+
+
+def apply_fill(state: dict[str, Any], text: str) -> str:
+    """
+    /fill 幣 [週期] 成交均價：你回報實際成交價 → 追蹤改用成交均價（重算 1R、保本價、報酬）。
+    沒有回報前，程式只記「試算入場價」，不會假設你已經成交。
+    """
+    parts = text.split()
+    nums = [p for p in parts[1:] if _to_float(p.replace(",", "")) is not None]
+    words = [p for p in parts[1:] if p not in nums]
+    if not nums or not words:
+        return "格式：<code>/fill ZEC 645.2</code>（可加週期：<code>/fill ZEC 30m 645.2</code>）"
+    px = float(nums[-1].replace(",", ""))
+    coin = words[0].upper()
+    tf = words[1] if len(words) > 1 else None
+    cands = [(k, v) for k, v in state.get("active", {}).items()
+             if v["symbol"].split("/")[0].upper() == coin and (tf is None or v["tf"] == tf) and not v.get("done")]
+    if not cands:
+        return f"找不到追蹤中的 {html.escape(coin)}{' ' + html.escape(tf) if tf else ''} 訊號，沒有記錄。"
+    k, sig = max(cands, key=lambda kv: kv[1].get("sent_ts", 0))
+    long_ = sig["direction"] == "long"
+    if (px <= sig["stop_loss"]) if long_ else (px >= sig["stop_loss"]):
+        return f"成交價 {_fmt_price(px)} 已經在止損 {_fmt_price(sig['stop_loss'])} 的另一側，請確認價格。"
+    sig.setdefault("entry_estimate", sig["entry"])
+    sig.update(avg_fill_price=px, entry=px, be_px=be_price(px, long_), triggered=True, status="ACTIVE", conditional=False)
+    sig.setdefault("triggered_ms", int(time.time() * 1000))
+    risk = abs(px - sig["stop_loss"])
+    r1 = abs(sig["take_profit"] - px) / risk
+    lev = sig.get("lev", 1)
+    log_event(state, sig["symbol"], sig["tf"], int(time.time() * 1000), "fill", f"成交均價 {px}", sig.get("sig_id", ""))
+    return (f"✅ 已記錄 <b>{html.escape(sig['symbol'])} ({sig['tf']})</b> 成交均價 <code>{_fmt_price(px)}</code>"
+            f"（試算是 {_fmt_price(sig['entry_estimate'])}）\n"
+            f"1R＝{_fmt_price(risk)}（止損 {_fmt_price(sig['stop_loss'])}），TP1 {r1:.2f}R，保本價改為 <code>{_fmt_price(sig['be_px'])}</code>\n"
+            f"若用 {lev}x 逐倉，打損約虧這筆保證金 {risk / px * lev * 100:.0f}%。之後的追蹤、套保檢查都用這個價格。")
 
 
 def _tg_post(method: str, **kwargs: Any) -> dict[str, Any]:
@@ -891,7 +937,10 @@ def _visible_len(text: str) -> int:
 
 
 def fit_caption(text: str, limit: int = 1024) -> str:
-    """把訊息塞進一張圖的說明：先縮短 AI 分析，再依 CAPTION_DROP_ORDER 刪掉次要段落"""
+    """把訊息塞進一張圖的說明：先縮短 AI 分析，再依 CAPTION_DROP_ORDER 刪掉次要段落（可展開區塊的標籤會保持成對）"""
+    if text.rstrip().endswith("</blockquote>"):
+        inner = fit_caption(text.rstrip()[: -len("</blockquote>")].rstrip("\n"), limit)
+        return inner + ("\n</blockquote>" if "<blockquote" in inner else "")
     blocks: list[list[str]] = []
     for line in text.split("\n"):  # 縮排行（情境的 ①②③、倉位提醒）跟著上一段
         if blocks and (line.startswith("  ") or not line.strip()):
@@ -927,15 +976,25 @@ def send_telegram_photo(
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print(f"[模擬推播] 未設定 Telegram（{_visible_len(use_caption)} 字），訊息內容如下：\n" + use_caption)
         return None
-    result = _tg_post(
-        "sendPhoto",
-        data={
-            "chat_id": TELEGRAM_CHAT_ID, "caption": use_caption, "parse_mode": "HTML",
-            **({"reply_parameters": json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})}
-               if reply_to else {}),
-        },
-        files={"photo": ("chart.png", image_bytes, "image/png")},
-    )
+    def _send(cap: str) -> dict[str, Any]:
+        return _tg_post(
+            "sendPhoto",
+            data={
+                "chat_id": TELEGRAM_CHAT_ID, "caption": cap, "parse_mode": "HTML",
+                **({"reply_parameters": json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})}
+                   if reply_to else {}),
+            },
+            files={"photo": ("chart.png", image_bytes, "image/png")},
+        )
+    try:
+        result = _send(use_caption)
+    except RuntimeError as exc:  # 舊版 Telegram 不認得可展開區塊 → 改成一般引用／純文字再送
+        if " 400" not in str(exc) or "<blockquote" not in use_caption:
+            raise
+        try:
+            result = _send(use_caption.replace("<blockquote expandable>", "<blockquote>"))
+        except RuntimeError:
+            result = _send(re.sub(r"</?blockquote[^>]*>", "", use_caption))
     if rest:
         try:  # 圖已經發出去了，補充文字失敗不要讓整筆重來（避免重複推播）
             send_telegram_text(rest, reply_to=result.get("message_id"))
@@ -955,6 +1014,20 @@ def _safe_join_lines(header: str, lines: list[str], max_len: int = 3900) -> str:
 
 
 # -------------------- 掃描時機 --------------------
+def nothing_new(state: dict[str, Any], symbol: str, tf: str, now_ms: int | None = None) -> bool:
+    """
+    不用抓資料就能判斷「這個週期沒有新的已收盤 K 線」：
+    依時鐘推算最新一根已收盤 K 線的開盤時間，已經掃過（或收盤太久、反正不會掃）就直接略過，省下 API 呼叫。
+    """
+    tf_ms = TF_MINUTES_MAP.get(tf, 30) * 60_000
+    now_ms = now_ms or int(time.time() * 1000)
+    last_open = now_ms // tf_ms * tf_ms - tf_ms
+    if (state["scanned"].get(f"{symbol}|{tf}") or 0) >= last_open:
+        return True
+    age_min = (now_ms - (last_open + tf_ms)) / 60_000
+    return age_min > max(60, min(tf_ms // 60_000, 180)) + 5  # 和 should_scan 同一個時限（多留 5 分鐘誤差）
+
+
 def should_scan(state: dict[str, Any], df: pd.DataFrame, symbol: str, tf: str) -> bool:
     """
     最新一根「已收盤」K 棒還沒掃過、而且收盤不久，才掃描。
@@ -1510,6 +1583,7 @@ def _push_signal(
     score_label: str = "AI 評分", score_value: float | None = None,
     track_extra: dict[str, Any] | None = None, swing_extra: dict[str, Any] | None = None,
     marks: dict[str, Any] | None = None,
+    title_override: str = "", summary_lines: str = "",
 ) -> list[str]:
     """畫標記圖 → 推 Telegram → 記錄冷卻與追蹤（型態版、斐波那契版共用）"""
     key = f"{symbol}|{tf}"
@@ -1533,6 +1607,9 @@ def _push_signal(
     dir_label = "🟢 做多 LONG" if direction == "long" else "🔴 做空 SHORT"
     is_high = risk_score >= HIGH_SCORE
 
+    short_id = f"{STRATEGY_VERSION}·{datetime.fromtimestamp(bar_close_ms / 1000, TZ_TW):%m%d-%H%M}·{stage}"
+    if marks is not None:  # 圖和文字用同一份訊號資料：圖上也印同一個 ID
+        marks = {**marks, "bar_info": (marks.get("bar_info", "") + f" · ID {short_id}").strip(" ·")}
     with _render_lock:  # matplotlib 不是 thread-safe，畫圖時排隊
         marked_chart = render_chart_png(
             df, symbol, tf, entry=entry_p, stop_loss=sl_p, take_profit=tp_p,
@@ -1562,6 +1639,12 @@ def _push_signal(
            else f"• <b>建議倍率上限</b>：<code>{lev}x</code>（止損距離 {sl_dist_pct:.2f}%）")
     )
     analysis = f"• <b>AI 分析</b>：{summary_safe}\n<i>以上為 AI 判讀，不是投資建議，請自行控管風險。</i>"
+    if summary_lines:  # 短版在上；其餘收進可展開區塊（同一則訊息，點開才看）
+        drop = ("• <b>進場方式", "• <b>觀察價</b>", "• <b>入場</b>", "• <b>現價", "• <b>有效至")
+        body = "\n".join(ln for ln in caption.split("\n")[1:] if not ln.startswith(drop))
+        caption = (title_override + summary_lines + "<blockquote expandable>\n📄 <b>詳細資料（點開）</b>\n" + body
+                   + f"\n• <b>訊號 ID</b>：{short_id}（圖上同一個 ID）")
+        analysis = analysis + "\n</blockquote>"
     with _send_lock:
         msg_id = send_telegram_photo(marked_chart, caption, analysis, reply_to=reply_to)
 
@@ -1971,10 +2054,15 @@ def plan_fib_trade(
     sl = (min(sl_base, entry) - buf) if long_ else (max(sl_base, entry) + buf)
     sl_struct = sl
     sl = min(sl, entry - MIN_SL_ATR * atr) if long_ else max(sl, entry + MIN_SL_ATR * atr)
-    sl_basis = f"{sl_src}{'減' if long_ else '加'} {FIB_SL_ATR:g} ATR（{_fmt_price(buf)}）"
+    sl_basis = f"{sl_src}{'減' if long_ else '加'} {FIB_SL_ATR:g} × ATR(14) {_fmt_price(atr)} ＝ {_fmt_price(buf)}"
     if abs(sl - sl_struct) > 1e-12:
         sl_basis += f"，再放寬到最少 {MIN_SL_ATR:g} ATR"
     tp1, tp2 = at(0.0), at(-0.272)
+    step = 10 ** -(1 if abs(sl) >= 1000 else 2 if abs(sl) >= 10 else 3 if abs(sl) >= 1 else 5)
+    sl = (np.floor(sl / step) * step) if long_ else (np.ceil(sl / step - 1e-9) * step)  # 取整時往外（更安全的一邊）
+    sl = _round_px(float(sl))
+    if entry_type == "市價進場" and ((entry >= tp1) if long_ else (entry <= tp1)):
+        return {"skip": f"試算入場 {_fmt_price(entry)} 已經到第一目標 {_fmt_price(tp1)}，略過這次進場"}
 
     speed = max(abs(leg) / max(setup["b_bar"] - setup["a_bar"], 1), 0.3 * atr)
     bars_to_entry = 0 if entry_type == "市價進場" else max(1, round(abs(last_close - entry) / (speed * 0.6)))
@@ -2185,9 +2273,10 @@ def position_lines(
     """
     sl_pct = abs(entry - sl) / entry
     margin_loss = sl_pct * lev * 100
-    lev_txt = f"• <b>槓桿</b>：上限 <code>{lev}x</code>，打損約虧<b>這筆保證金</b>的 {margin_loss:.0f}%（不是帳戶的 {margin_loss:.0f}%）\n"
+    lev_txt = (f"• <b>槓桿</b>：上限 <code>{lev}x</code>；若用 {lev}x 逐倉，打損約虧<b>這筆保證金</b>的 {margin_loss:.0f}%"
+               f"（止損價差 {sl_pct * 100:.2f}% × {lev}，不是帳戶的 {margin_loss:.0f}%）\n")
     if ACCOUNT_BALANCE <= 0:
-        return lev_txt + "• <b>倉位</b>：未設定 ACCOUNT_BALANCE，請用「帳戶 × 風險% ÷ 止損價差」自行計算\n"
+        return lev_txt + "• <b>倉位</b>：未計算（沒有設定帳戶資金與風險比例），只發觀察提醒；可自行用「可承受虧損 ÷ 止損價差」估算\n"
     risk_usd = ACCOUNT_BALANCE * RISK_PCT / 100
     unit_risk = abs(entry - sl) + (2 * FEE_PCT + SLIPPAGE_PCT) / 100 * entry
     qty = risk_usd / unit_risk
@@ -2280,6 +2369,11 @@ def analyze_fib(
         out.append(tag + "已有同向持倉，交給持倉與停損規則處理，不重複進場")
         print(f"[斐波那契] {symbol} {tf} 已有同向持倉，略過新訊號")
         return out
+    if (plan and "skip" not in plan and same_swing and plan["entry_type"] == "市價進場" and prev.get("expire_ms")
+            and int(time.time() * 1000) >= prev["expire_ms"]):
+        exp_txt = datetime.fromtimestamp(prev["expire_ms"] / 1000, TZ_TW).strftime("%m-%d %H:%M")
+        out.append(tag + f"整組訊號已到期（有效至 {exp_txt}），不再新進場")
+        return out
     if plan and "skip" not in plan and same_swing and plan["entry_type"] != "市價進場":
         out.append(tag + "條件掛單已推過，等到價確認")
         return out
@@ -2368,8 +2462,8 @@ def analyze_fib(
         prot_line += (f"• <b>持倉檢查</b>：成交後走到 {trig_lab} 再回吐一半以上，AI 會判斷續抱／套保／出場；"
                       f"有反轉或虧損風險才通知你\n")
     tp_mgmt = (
-        f"• <b>出場管理</b>：到 TP1 平 {TP1_CLOSE_PCT:.0%}，剩餘止損移到保本 <code>{_fmt_price(be)}</code>"
-        f"（入場 ± 雙邊手續費與滑價；請以實際成交均價重算），TP2 平剩餘\n"
+        f"• <b>出場管理</b>：TP1 確認成交後平 {TP1_CLOSE_PCT:.0%}，剩餘止損移到保本 <code>{_fmt_price(be)}</code>"
+        f"（入場 {'+' if long_ else '−'} 每單位成本 {_fmt_price(abs(be - plan['entry']))}；回覆 /fill 成交價後自動重算），TP2 平剩餘\n"
         if 0 < TP1_CLOSE_PCT < 1 else ""
     )
     elig = (
@@ -2407,9 +2501,11 @@ def analyze_fib(
     risk_ = abs(plan["entry"] - plan["stop_loss"]) or 1e-12
     r1_, r2_ = abs(plan["take_profit"] - plan["entry"]) / risk_, abs(plan["take_profit2"] - plan["entry"]) / risk_
     be_r_ = abs(be - plan["entry"]) / risk_
+    cost_r = (2 * FEE_PCT + SLIPPAGE_PCT) / 100 * plan["entry"] / risk_
+    g_all, g_be = TP1_CLOSE_PCT * r1_ + (1 - TP1_CLOSE_PCT) * r2_, TP1_CLOSE_PCT * r1_ + (1 - TP1_CLOSE_PCT) * be_r_
     rr_line = (
-        f"• <b>報酬試算</b>（各平 {TP1_CLOSE_PCT:.0%}、未扣費）：全到 TP2 約 +{TP1_CLOSE_PCT * r1_ + (1 - TP1_CLOSE_PCT) * r2_:.2f}R；"
-        f"只到 TP1、剩餘保本約 +{TP1_CLOSE_PCT * r1_ + (1 - TP1_CLOSE_PCT) * be_r_:.2f}R；止損 -1R（兩個目標不能相加）\n"
+        f"• <b>報酬試算</b>（{'以觀察價假設、' if not is_entry else '以試算入場、'}各平 {TP1_CLOSE_PCT:.0%}）：全到 TP2 毛 +{g_all:.2f}R／扣費約 +{g_all - cost_r:.2f}R；"
+        f"只到 TP1、剩餘保本 毛 +{g_be:.2f}R／扣費約 +{g_be - cost_r:.2f}R；止損 -1R（兩個目標不能相加）\n"
         if 0 < TP1_CLOSE_PCT < 1 else ""
     )
     recalc = ""
@@ -2441,6 +2537,34 @@ def analyze_fib(
         + history_bars_hint(state, tf)
     )
     leg_txt = f"{'上漲' if long_ else '下跌'}波段 {_fmt_price(setup['a'])} → {_fmt_price(setup['b'])}"
+    # ---- 首則訊息的短版摘要（狀態、下一步、期限）；細節放進可展開的區塊 ----
+    tf_min_ = TF_MINUTES_MAP.get(tf, 30)
+    bar_dt = (df["dt"].iloc[-1] + timedelta(minutes=tf_min_)).to_pydatetime().astimezone(TZ_TW)
+    expire_dt = bar_dt + timedelta(minutes=tf_min_ * plan["valid_bars"])
+    live = df.attrs.get("live")
+    coin = symbol.split("/")[0]
+    pair = symbol.split(":")[0]
+    ep, slp = _fmt_price(plan["entry"]), _fmt_price(plan["stop_loss"])
+    tp1p, tp2p = _fmt_price(plan["take_profit"]), _fmt_price(plan["take_profit2"])
+    px_line = (f"{bar_dt:%m/%d %H:%M} {tf} 收盤 {_fmt_price(last_price)}"
+               + (f"｜即時約 {_fmt_price(live)}" if live else ""))
+    side_w, brk_w, ext_w = ("上方", "站上", "高") if long_ else ("下方", "跌破", "低")
+    if not is_entry:
+        head_title = f"🔔 <b>{html.escape(pair)} · {tf}｜{'偏多' if long_ else '偏空'}觀察中，{'已到價、尚未確認' if plan.get('reached') else '尚未到價'}</b>\n"
+        rule_txt = (f"觸價後，當根須收在 {ep} {side_w}。下一根收盤{brk_w}候選K{ext_w}點才確認。"
+                    if FIB_CONFIRM_MODE == "next" else f"觸價後收回 {ep} {side_w}並出現反轉訊號才確認。")
+        summ = (f"{px_line}｜觀察價 <code>{ep}</code>\n"
+                f"止損 <code>{slp}</code>｜TP1 <code>{tp1p}</code>｜TP2 <code>{tp2p}</code>\n"
+                f"{rule_txt}\n"
+                f"未成交前若 {tf} 收盤 {cmp_} {_fmt_price(invalid_px)}，取消本次觀察（不算止損）。\n"
+                f"有效至 {expire_dt:%m/%d %H:%M}（UTC+8）｜尚無成交價，報酬只以觀察價假設\n")
+    else:
+        head_title = f"🔔 <b>{html.escape(pair)} · {tf}｜{'做多' if long_ else '做空'}訊號確認（試算入場）</b>\n"
+        summ = (f"{px_line}\n"
+                f"試算入場 <code>{ep}</code>（下一根開盤價，不是你的成交價）\n"
+                f"止損 <code>{slp}</code>｜TP1 <code>{tp1p}</code>（{r1_:.2f}R）｜TP2 <code>{tp2p}</code>\n"
+                f"已進場請回覆 <code>/fill {html.escape(coin)} 成交均價</code>，我會用實際價重算保本與報酬\n"
+                f"有效至 {expire_dt:%m/%d %H:%M}（UTC+8），過了不再新進場\n")
     return _push_signal(
         state, out, symbol, tf, df,
         direction=direction, entry_type=plan["entry_type"], entry_p=plan["entry"], sl_p=plan["stop_loss"],
@@ -2455,7 +2579,9 @@ def analyze_fib(
         track_extra={"invalid_px": invalid_px, "be_px": be, "fib": {f"{r:g}": px for r, px in lv.items()},
                      "a_ms": int(setup["seg"]["timestamp"].iloc[setup["a_bar"]]),
                      "b_ms": int(setup["seg"]["timestamp"].iloc[setup["b_bar"]])},
-        swing_extra={"plan_entry": plan["entry"], "plan_rr": round(rr_now, 2)} if not is_entry else None,
+        swing_extra={"plan_entry": plan["entry"], "plan_rr": round(rr_now, 2), "expire_ms": int(expire_dt.timestamp() * 1000)}
+        if not is_entry else None,
+        title_override=head_title, summary_lines=summ,
         marks={**_chart_marks(setup, plan, invalid_px, is_entry), "structure": st_marks, "vol_ratio": vr,
                "b_bar": setup["b_bar"], "tf": tf,
                "bar_info": f"last bar closed {(df['dt'].iloc[-1] + timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW):%m-%d %H:%M}"
@@ -2656,46 +2782,71 @@ def run(ignore_time_window: bool = False) -> None:
     except Exception as exc:
         print(f"[追蹤失敗] {_redact(str(exc))}")
 
-    # ---- 第一步：抓資料、畫底圖（很快，依序做） ----
+    # ---- 第一步：先用時鐘判斷哪些週期有新收盤 K 線，只抓需要的（多組同時抓） ----
+    todo: list[tuple[str, str]] = []
     for raw_symbol in SYMBOLS:
         symbol = raw_symbol.strip()
-        if not symbol:
-            continue
-        short_sym = html.escape(symbol.split("/")[0])
-        current_price = fetch_ticker_price(exchange, symbol, fallback_exchange)
-
         for raw_tf in TIMEFRAMES:
             tf = raw_tf.strip()
-            if not tf:
+            if not symbol or not tf:
                 continue
-            key = f"{symbol}|{tf}"
-            try:
-                in_cd, prev_pat = is_in_cooldown_precheck(state, symbol, tf, current_price)
-                if in_cd:
-                    status_lines.append(f"• <b>{short_sym} ({tf})</b>：⏳ 冷卻中（{html.escape(prev_pat)}）")
-                    print(f"[冷卻跳過] {symbol} {tf}")
-                    continue
+            if not force and nothing_new(state, symbol, tf):
+                print(f"[略過] {symbol} {tf} 沒有新的已收盤 K 棒（不抓資料）")
+                continue
+            todo.append((symbol, tf))
+    local = threading.local()
 
-                df = fetch_ohlcv(exchange, symbol, tf, limit=CANDLE_LIMIT, fallback_exchange=fallback_exchange)
-                if len(df) < 60:
-                    status_lines.append(f"• <b>{short_sym} ({tf})</b>：K 線太少（{len(df)} 根），略過")
-                    continue
-                if not force and not should_scan(state, df, symbol, tf):
-                    last_close = (df["dt"].iloc[-1] + pd.Timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW)
-                    print(f"[略過] {symbol} {tf} 最新已收盤 K 棒 {last_close:%m-%d %H:%M} 已掃過或收盤太久")
-                    continue
+    def _ex() -> tuple[ccxt.Exchange, ccxt.Exchange | None]:
+        if not hasattr(local, "ex"):  # 每個執行緒自己的交易所連線（ccxt 物件不保證 thread-safe）
+            local.ex = getattr(ccxt, EXCHANGE_ID)({"enableRateLimit": True})
+            local.fb = fallback_cls({"enableRateLimit": True}) if fallback_cls else None
+        return local.ex, local.fb
 
-                df = add_indicators(df)
-                state["scanned"][key] = int(df["timestamp"].iloc[-1])
-                last_close = (df["dt"].iloc[-1] + pd.Timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW)
-                print(f"[送 AI 分析] {symbol} {tf}（K 棒收盤 {last_close:%m-%d %H:%M}）")
-                htf_trend = get_htf_trend(exchange, fallback_exchange, symbol, tf, htf_cache) if HTF_FILTER != "off" else "range"
-                if HTF2_MAP.get(tf):
-                    _HTF2[key] = get_htf_trend(exchange, fallback_exchange, symbol, tf, htf_cache, htf=HTF2_MAP[tf])
-                chart = render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI) if STRATEGY == "pattern" else b""
-                jobs.append((symbol, tf, df, chart, htf_trend))
-            except Exception as exc:
-                _record_failure(state, symbol, tf, exc, status_lines, error_lines)
+    price_cache: dict[str, float | None] = {}
+
+    def prepare(symbol: str, tf: str) -> tuple[str, Any]:
+        """回傳 ("job", 資料) / ("status", 文字) / ("skip", None)"""
+        ex, fb = _ex()
+        short_sym = html.escape(symbol.split("/")[0])
+        key = f"{symbol}|{tf}"
+        if key in state["sent"]:  # 只有在冷卻名單上才需要現價
+            if symbol not in price_cache:
+                price_cache[symbol] = fetch_ticker_price(ex, symbol, fb)
+            in_cd, prev_pat = is_in_cooldown_precheck(state, symbol, tf, price_cache[symbol])
+            if in_cd:
+                print(f"[冷卻跳過] {symbol} {tf}")
+                return "status", f"• <b>{short_sym} ({tf})</b>：⏳ 冷卻中（{html.escape(prev_pat)}）"
+        df = fetch_ohlcv(ex, symbol, tf, limit=CANDLE_LIMIT, fallback_exchange=fb)
+        if len(df) < 60:
+            return "status", f"• <b>{short_sym} ({tf})</b>：K 線太少（{len(df)} 根），略過"
+        if not force and not should_scan(state, df, symbol, tf):
+            print(f"[略過] {symbol} {tf} 最新已收盤 K 棒已掃過或收盤太久")
+            return "skip", None
+        df = add_indicators(df)
+        htf_trend = get_htf_trend(ex, fb, symbol, tf, htf_cache) if HTF_FILTER != "off" else "range"
+        if HTF2_MAP.get(tf):
+            _HTF2[key] = get_htf_trend(ex, fb, symbol, tf, htf_cache, htf=HTF2_MAP[tf])
+        last_close = (df["dt"].iloc[-1] + pd.Timedelta(minutes=TF_MINUTES_MAP.get(tf, 30))).tz_convert(TZ_TW)
+        print(f"[送分析] {symbol} {tf}（K 棒收盤 {last_close:%m-%d %H:%M}）")
+        return "job", (df, htf_trend)
+
+    if todo:
+        with ThreadPoolExecutor(max_workers=max(1, min(FETCH_WORKERS, len(todo)))) as pool:
+            futs = {pool.submit(prepare, s_, t_): (s_, t_) for s_, t_ in todo}
+            for fut in as_completed(futs):
+                symbol, tf = futs[fut]
+                try:
+                    kind, val = fut.result()
+                except Exception as exc:
+                    _record_failure(state, symbol, tf, exc, status_lines, error_lines)
+                    continue
+                if kind == "status":
+                    status_lines.append(val)
+                elif kind == "job":
+                    df, htf_trend = val
+                    state["scanned"][f"{symbol}|{tf}"] = int(df["timestamp"].iloc[-1])
+                    chart = render_chart_png(df, symbol, tf, dpi=CHART_DPI_AI) if STRATEGY == "pattern" else b""
+                    jobs.append((symbol, tf, df, chart, htf_trend))
     save_state(state)
     print(f"[資料準備完成] {len(jobs)} 組要給 AI 分析，同時跑 {MAX_WORKERS} 組（{time.time() - t0:.0f}s）")
 
