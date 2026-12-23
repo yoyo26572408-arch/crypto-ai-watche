@@ -40,14 +40,14 @@ PLOT_BARS = 85
 MIN_AI_CONFIDENCE = int(os.getenv("MIN_AI_CONFIDENCE", "7"))
 AI_BT_WORKERS = int(os.getenv("AI_BT_WORKERS", "4"))  # AI 回測同時幾個請求
 STRATEGY = os.getenv("STRATEGY", "fib")  # fib=斐波那契（預設）；pattern=舊版型態辨識
-FIB_MIN_LEG_ATR = float(os.getenv("FIB_MIN_LEG_ATR", "4"))   # 波段至少要幾倍 ATR 才算數
+FIB_MIN_LEG_ATR = float(os.getenv("FIB_MIN_LEG_ATR", "9"))   # 波段至少要幾倍 ATR 才算數（回測：小於 9 倍的波段勝率與期望值都較差）
 FIB_MAX_BARS_AFTER = int(os.getenv("FIB_MAX_BARS_AFTER", "40"))  # 波段高低點之後最多幾根 K 線內有效
 FIB_PENDING_BARS = int(os.getenv("FIB_PENDING_BARS", "8"))    # 0.618 限價掛單有效幾根 K 線
 FIB_AT_LEVEL_ATR = float(os.getenv("FIB_AT_LEVEL_ATR", "0.3"))  # 現價離 0.618/0.786 在幾倍 ATR 內＝「剛好在點位」，可現價進場
 FIB_CONFIRM_MIN = int(os.getenv("FIB_CONFIRM_MIN", "1"))     # 到點位後至少要幾個反轉確認才叫你進場
 FIB_SL_ATR = float(os.getenv("FIB_SL_ATR", "0.5"))           # 止損放在結構高/低點外側幾倍 ATR
 FIB_INVALID_LEVEL = float(os.getenv("FIB_INVALID_LEVEL", "0.786"))  # 收盤超過（或剛好等於）這個回撤位＝構想失效
-STRATEGY_VERSION = "fib-v14"  # 寫進訊號編號與事件紀錄；同一商品＋週期＋收盤時間＋版本只處理一次
+STRATEGY_VERSION = "fib-v15"  # 寫進訊號編號與事件紀錄；同一商品＋週期＋收盤時間＋版本只處理一次
 def _parse_steps(txt: str) -> list[tuple[float, float]]:
     out = []
     for part in txt.replace(" ", "").split(","):
@@ -93,7 +93,8 @@ FIB_LEVELS = (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0)
 # ---- 提高勝率用的過濾（都可用環境變數調整或關閉） ----
 HTF_FILTER = os.getenv("HTF_FILTER", "align")   # align=必須順大週期（回測較好，預設）；against=只排除逆勢；off=關閉
 ENTRY_STYLE = os.getenv("ENTRY_STYLE", "limit")  # limit=在 0.618/0.786 直接掛限價（回測較好，預設）；confirm=舊版等反轉確認才進
-TP1_R = float(os.getenv("TP1_R", "0.7"))          # 限價模式：TP1 放在 +幾 R（到了平 TP1_CLOSE_PCT，剩餘保本、放到原本的前高/前低）
+ONE_AT_A_TIME = os.getenv("ONE_AT_A_TIME", "1") != "0"  # 同幣同週期一次只拿一筆：有部位時不推新單；一張成交就撤其他掛單
+TP1_R = float(os.getenv("TP1_R", "0.5"))          # 限價模式：TP1 放在 +幾 R（到了平 TP1_CLOSE_PCT，剩餘保本、放到原本的前高/前低）
 MIN_SL_ATR = float(os.getenv("MIN_SL_ATR", "0.8"))  # 止損至少要離入場幾倍 ATR，太窄容易被洗掉
 RSI_CHASE = float(os.getenv("RSI_CHASE", "75"))     # 市價做多 RSI 高於此值（做空低於 100-此值）視為追高殺低
 VOL_CONFIRM = float(os.getenv("VOL_CONFIRM", "1.2"))  # 突破型態市價進場，訊號 K 棒量要 ≥ 均量幾倍；0=關閉
@@ -539,8 +540,8 @@ def render_chart_png(
                     bbox=dict(boxstyle="round,pad=0.12", facecolor="#0b0e11", edgecolor="none", alpha=0.75),
                 )
             ax_main.plot(
-                [a_bar, int(fib["b_bar"])], [lv[1.0], lv[0.0]], color="#7e57c2", linewidth=1.4,
-                linestyle=":", alpha=0.9, zorder=3,
+                [a_bar, int(fib["b_bar"])], [lv[1.0], lv[0.0]], color="#7e57c2", linewidth=1.2,
+                linestyle=":", alpha=0.45, zorder=3,
             )
 
         if marks:  # OB / FVG 區域、BOS、CHoCH、確認 K 棒、失效價
@@ -550,7 +551,8 @@ def render_chart_png(
                 col = "#42a5f5" if z["kind"] == "FVG" else "#ab47bc"
                 x0 = max(0, int(z["bar"]))  # 和圖上同一段 K 線的索引
                 ax_main.fill_between([x0, n + 0.5], z["lo"], z["hi"], color=col, alpha=0.06 if z["filled"] else 0.14, zorder=1)
-                ax_main.text(n + 0.6, (z["lo"] + z["hi"]) / 2, f"{z['kind']}{' (filled)' if z['filled'] else ''}", color=col,
+                ax_main.text(n + 0.6, (z["lo"] + z["hi"]) / 2,
+                             f"{z['kind']} {_fmt_price(z['lo'])}-{_fmt_price(z['hi'])}{' (filled)' if z['filled'] else ''}", color=col,
                              fontsize=7, va="center", ha="left", zorder=7)
             bos = marks.get("bos")
             if bos:
@@ -592,7 +594,8 @@ def render_chart_png(
             same_px = entry_v is not None and marks.get("invalid") is not None and abs(marks["invalid"] - entry_v) < 1e-9
             if marks.get("invalid") is not None and not same_px:  # 和觀察價同價時只畫一條（規則寫在標題列）
                 ax_main.axhline(marks["invalid"], color="#ff9800", linestyle=(0, (4, 3)), linewidth=1, alpha=0.9)
-                inv_lab = ("Cancel if unfilled (close) " if marks.get("cancel_px") is not None else "Exit on close ")
+                inv_lab = ("Filled: exit on close " if marks.get("limit")
+                           else "Cancel if unfilled (close) " if marks.get("cancel_px") is not None else "Exit on close ")
                 ax_main.text(n + 0.5, marks["invalid"], f"{inv_lab}{_fmt_price(marks['invalid'])} ", color="#ff9800",
                              fontsize=7.5, va="bottom", ha="right", zorder=7)
 
@@ -603,7 +606,8 @@ def render_chart_png(
             if watch_only and len(xs) > 2:
                 ax_main.plot(xs[:2], ys[:2], color="#f0b90b", linewidth=1.6, linestyle="--", alpha=0.9, zorder=6)
                 ax_main.plot(xs[1:], ys[1:], color="#f0b90b", linewidth=1.0, linestyle=":", alpha=0.3, zorder=6)
-                ax_main.text(xs[2], ys[2], "if confirmed\n", color="#f0b90b", fontsize=7, va="bottom", ha="right",
+                ax_main.text(xs[2], ys[2], ("if filled\n" if (marks or {}).get("limit") else "if confirmed\n"), color="#f0b90b",
+                             fontsize=7, va="bottom", ha="right",
                              alpha=0.5, zorder=8)
             else:
                 ax_main.plot(xs, ys, color="#f0b90b", linewidth=1.8, linestyle="--", alpha=0.95, zorder=6)
@@ -611,7 +615,11 @@ def render_chart_png(
                              ha="right", alpha=0.8, zorder=8)
             ax_main.scatter(xs[1:], ys[1:], color="#f0b90b", s=22, zorder=7, alpha=0.5 if watch_only else 1)
             cpx = (marks or {}).get("cancel_px")
-            if cpx is not None and len(xs) > 1:  # 取消情境：越過觀察價/失效價收盤 → 原路徑作廢
+            if cpx is not None and len(xs) > 1 and (marks or {}).get("limit"):  # 限價：沒回到限價就先到 TP2 → 撤單（不穿過進場價）
+                ax_main.plot([xs[0], xs[0] + 4], [ys[0], cpx], color="#ff9800", linewidth=1.3, linestyle="--", alpha=0.8, zorder=6)
+                ax_main.text(xs[0] + 4, cpx, " Unfilled: cancel if TP2 first", color="#ff9800", fontsize=7.5, va="bottom",
+                             ha="left", zorder=8)
+            elif cpx is not None and len(xs) > 1:  # 取消情境：越過觀察價/失效價收盤 → 原路徑作廢
                 ax_main.plot([xs[1], xs[1] + 4], [ys[1], cpx], color="#ff9800", linewidth=1.3, linestyle="--", alpha=0.8, zorder=6)
                 ax_main.text(xs[1] + 4, cpx, " Cancel (unfilled, close)", color="#ff9800", fontsize=7.5, va="bottom",
                              ha="left", zorder=8)
@@ -641,7 +649,12 @@ def render_chart_png(
             )
 
         right_x = n + 1.5 + proj_ext
+        if (marks or {}).get("limit") and entry_v is not None and sl_v is not None and tp_v is not None:
+            ax_main.fill_between([n - 0.5, right_x], min(entry_v, sl_v), max(entry_v, sl_v), color="#f6465d", alpha=0.07, zorder=1)
+            ax_main.fill_between([n - 0.5, right_x], min(entry_v, tp_v), max(entry_v, tp_v), color="#0ecb81", alpha=0.07, zorder=1)
         lines_to_draw: list[tuple[str, float, str, str, str]] = []
+        if (marks or {}).get("limit"):
+            lines_to_draw.append(("Close", last_price, "#b2b5be", "#1e2329", ":"))
         if tp2_v is not None:
             lines_to_draw.append(("TP2", tp2_v, "#0ecb81", "#0c261d", ":"))
         if tp_v is not None:
@@ -811,7 +824,7 @@ def stage2_score_risk_and_plan(
 
 # -------------------- Telegram --------------------
 # ==================== 手動交易紀錄（只記帳，不會向交易所下單） ====================
-TRADE_CMDS = ("/fill", "/fix", "/partial", "/close", "/cancel", "/status", "/history")
+TRADE_CMDS = ("/fill", "/fix", "/add", "/partial", "/close", "/cancel", "/status", "/history")
 TRADE_CMD_MAX_AGE_H = 24  # 交易回報指令最多處理多久以前的訊息（排程延遲也不會漏記）
 
 
@@ -843,6 +856,11 @@ def journal_replay(sig: dict[str, Any], ops: list[dict[str, Any]]) -> dict[str, 
                 j["r"] += ex["frac"] * (ex["price"] - j["avg"]) * sign / unit
                 if j["qty"] is not None:
                     j["usdt"] += ex["frac"] * j["qty"] * (ex["price"] - j["avg"]) * sign
+        elif kind == "add":  # 部分成交後又成交一部分：加權平均、數量相加（只在還沒分批出場前）
+            q0 = j["qty"] or 0.0
+            j["avg"] = (j["avg"] * q0 + op["price"] * op["qty"]) / (q0 + op["qty"])
+            j["qty"] = q0 + op["qty"]
+            j["rem_qty"] = j["qty"] * j["rem_frac"]
         elif kind in ("partial", "close"):
             frac = j["rem_frac"] * (op["pct"] / 100 if kind == "partial" else 1.0)
             unit = abs(j["avg"] - sig["sl"]) or 1e-12
@@ -902,8 +920,9 @@ def _sync_tracking(state: dict[str, Any], sig: dict[str, Any], j: dict[str, Any]
             continue
         if j["avg"] is not None and j["status"] == "OPEN":
             long_ = t["direction"] == "long"
-            t.setdefault("entry_estimate", t["entry"])
-            t.update(avg_fill_price=j["avg"], entry=j["avg"], be_px=be_price(j["avg"], long_), triggered=True,
+            t.setdefault("entry_estimate", t["entry"])  # 程式的模擬成交價（觸價）留著，不被人工回報蓋掉
+            t.setdefault("sim_triggered_ms", t.get("triggered_ms"))
+            t.update(avg_fill_price=j["avg"], fill_qty=j["qty"], fill_source="manual", entry=j["avg"], be_px=be_price(j["avg"], long_), triggered=True,
                      status="ACTIVE", conditional=False)
             t.setdefault("triggered_ms", int(time.time() * 1000))
         elif j["status"] == "CLOSED":
@@ -930,7 +949,7 @@ def handle_trade_command(state: dict[str, Any], msg: dict[str, Any], update_id: 
             j = journal_replay(s, jj["ops"])
             coin = s["symbol"].split("/")[0]
             rem = _qty_txt(j["rem_qty"], coin) if j["qty"] is not None else f"{j['rem_frac']:.0%}"
-            rows.append(f"• {_sig_line(s)}\n  均價 {_fmt_price(j['avg'])}｜剩餘 {rem}｜已實現 "
+            rows.append(f"• {_sig_line(s)}\n  均價 {_fmt_price(j['avg'])}｜持倉（止損單數量）{rem}｜已實現 "
                         + (f"{j['usdt']:+,.2f} USDT／" if j["qty"] is not None else "") + f"{j['r']:+.2f}R"
                         + f"｜更新 {datetime.fromtimestamp(jj['updated'], TZ_TW):%m-%d %H:%M}")
         return "📒 <b>持倉紀錄（手動回報資料）</b>\n" + ("\n".join(rows) if rows else "目前沒有回報中的部位。")
@@ -983,6 +1002,16 @@ def handle_trade_command(state: dict[str, Any], msg: dict[str, Any], update_id: 
         if cmd == "/fix" and j["avg"] is None:
             return head + "還沒有成交紀錄，請用 /fill。"
         op.update(op=cmd[1:], price=px, qty=qty)
+    elif cmd == "/add":
+        if j["avg"] is None or not j["qty"]:
+            return head + "還沒有含數量的成交紀錄，請先用 <code>/fill 均價 數量</code>。"
+        if j["exits"]:
+            return head + "已經分批出場過，不能再補成交；要更正請用 /fix。"
+        if len(nums) < 2:
+            return head + "格式：<code>/add 成交價 數量</code>（掛單分批成交時，補上新成交的部分）"
+        if (nums[0] - s["sl"]) * sign <= 0:
+            return head + f"成交價 {_fmt_price(nums[0])} 在止損 {_fmt_price(s['sl'])} 的另一側，請確認，這次沒有記帳。"
+        op.update(op="add", price=nums[0], qty=nums[1])
     elif cmd == "/partial":
         if j["avg"] is None:
             return head + "還沒有成交紀錄，請先 /fill 均價 數量。"
@@ -1009,6 +1038,9 @@ def handle_trade_command(state: dict[str, Any], msg: dict[str, Any], update_id: 
     _sync_tracking(state, s, j)
     log_event(state, s["symbol"], s["tf"], int(op["ts"] * 1000), f"manual:{op['op']}",
               " ".join(parts[1:])[:80], s.get("sig_id", ""))
+    if op["op"] == "add":
+        return head + (f"➕ 補記成交 {_qty_txt(op['qty'], coin)} @ {_fmt_price(op['price'])}：均價 <code>{_fmt_price(j['avg'])}</code>，"
+                       f"共 {_qty_txt(j['qty'], coin)}。止損／保護單請設 {_qty_txt(j['rem_qty'], coin)}（只算已成交的部分）。")
     if op["op"] in ("fill", "fix"):
         unit = abs(j["avg"] - s["sl"])
         r1 = (s["tp1"] - j["avg"]) * sign / unit
@@ -1627,6 +1659,19 @@ def monitor_active_signals(
         events = _evaluate_signal(sig, candles, now_ms, TF_MINUTES_MAP.get(mtf, 5) * 60_000)
         for ev, detail in events:
             log_event(state, sig["symbol"], sig["tf"], sig.get("last_ms"), ev, detail, sig.get("sig_id", ""))
+        if ONE_AT_A_TIME and any(ev == "triggered" for ev, _ in events) and sig.get("entry_type") == "回踩限價":
+            # 一次只拿一筆（回測依據）：同幣同週期還沒成交的其他限價單撤掉，並提醒你去交易所撤單
+            for oid, o in active.items():
+                if (oid != sid and o.get("symbol") == sig["symbol"] and o.get("tf") == sig["tf"] and not o.get("triggered")
+                        and not o.get("done") and o.get("entry_type") == "回踩限價"):
+                    o.update(done=True, outcome="cancel", r=0.0, status="CANCELLED")
+                    log_event(state, o["symbol"], o["tf"], sig.get("last_ms"), "cancel", "另一張限價單已成交，這張撤掉", o.get("sig_id", ""))
+                    send_telegram_text(
+                        f"🚫 <b>請撤掉這張限價單</b>｜{html.escape(o['symbol'].split(':')[0])} {o['tf']}"
+                        f"{(' ' + o['code']) if o.get('code') else ''}\n"
+                        f"限價 <code>{_fmt_price(o['entry'])}</code> 還沒成交，但同幣同週期的"
+                        f"{(' ' + sig['code'] + ' ') if sig.get('code') else '另一張單'}已經成交。一次只拿一筆，這張請到交易所撤單。",
+                        reply_to=o.get("msg_id"))
         last_px = candles[-1][4] if candles else None
         dir_txt = "做多" if sig["direction"] == "long" else "做空"
         done = bool(sig.get("done"))
@@ -2291,6 +2336,7 @@ def plan_fib_trade(
     sl_struct = sl
     sl = min(sl, entry - MIN_SL_ATR * atr) if long_ else max(sl, entry + MIN_SL_ATR * atr)
     sl_basis = f"{sl_src}{'減' if long_ else '加'} {FIB_SL_ATR:g} × ATR(14) {_fmt_price(atr)} ＝ {_fmt_price(buf)}"
+    sl_short = f"{sl_src} {'−' if long_ else '+'} {FIB_SL_ATR:g}×ATR {_fmt_price(buf)}"
     if abs(sl - sl_struct) > 1e-12:
         sl_basis += f"，再放寬到最少 {MIN_SL_ATR:g} ATR"
     tp1, tp2 = at(0.0), at(-0.272)
@@ -2326,7 +2372,7 @@ def plan_fib_trade(
         f"  若收盤{'跌破' if long_ else '突破'} {FIB_INVALID_LEVEL:g}（{_fmt_price(invalid_px)}）：{'做多' if long_ else '做空'}構想失效"
     )
     return {
-        "entry": entry, "stop_loss": sl, "take_profit": tp1, "take_profit2": tp2, "rr_target": rr_target,
+        "entry": entry, "stop_loss": sl, "take_profit": tp1, "take_profit2": tp2, "rr_target": rr_target, "sl_short": sl_short,
         "entry_type": entry_type,
         "valid_bars": 2 if entry_type == "市價進場" else max(FIB_PENDING_BARS, bars_to_entry + 2),
         "entry_r": entry_r, "cond": cond, "confirms": confirms, "scenarios": scenarios,
@@ -2391,7 +2437,7 @@ def find_ob_fvg(seg: pd.DataFrame, setup: dict[str, Any], price: float, tol: flo
     zones: list[dict[str, Any]] = []
 
     def add(kind: str, lo: float, hi: float, bar: int, filled: bool) -> None:
-        contains = lo <= price <= hi
+        contains = lo < price < hi  # 只碰到邊界＝相鄰，不算在區內（避免相鄰區間重複計分）
         dist = 0.0 if contains else min(abs(price - lo), abs(price - hi))
         zones.append({"kind": kind, "lo": lo, "hi": hi, "bar": bar, "contains": contains, "dist": dist, "filled": filled})
 
@@ -2428,7 +2474,7 @@ def find_ob_fvg(seg: pd.DataFrame, setup: dict[str, Any], price: float, tol: flo
     return zones
 
 
-def ob_fvg_score(zones: list[dict[str, Any]]) -> tuple[int, list[str]]:
+def ob_fvg_score(zones: list[dict[str, Any]], fib_zone: tuple[float, float] | None = None) -> tuple[int, list[str]]:
     """15＝進場價同時在 OB 與 FVG 內；10＝在一個區內、另一個在容許距離內；8＝只在一個區內；4＝只是接近；已回補的不算"""
     live = [z for z in zones if not z["filled"]]
     inside = [z for z in live if z["contains"]]
@@ -2445,8 +2491,13 @@ def ob_fvg_score(zones: list[dict[str, Any]]) -> tuple[int, list[str]]:
         pts = 0
     labels = []
     for z in zones:
-        st = "已回補，不計" if z["filled"] else ("進場價在區內" if z["contains"] else f"進場價在區外 {_fmt_price(z['dist'])}")
-        labels.append(f"{z['kind']} {_fmt_price(z['lo'])}–{_fmt_price(z['hi'])}（{st}）")
+        st = ("已回補，不計" if z["filled"] else "進場價在區內" if z["contains"]
+              else "進場價剛好在邊界（相鄰，不算區內）" if z["dist"] == 0 else f"進場價在區外 {_fmt_price(z['dist'])}")
+        ov = ""
+        if fib_zone:  # 用未四捨五入的價位算和 0.5–0.618 回撤區的交集寬度
+            w_ = min(z["hi"], max(fib_zone)) - max(z["lo"], min(fib_zone))
+            ov = f"；和 0.5–0.618 區重疊 {_fmt_price(w_)}" if w_ > 0 else "；和 0.5–0.618 區沒有重疊"
+        labels.append(f"{z['kind']} {_fmt_price(z['lo'])}–{_fmt_price(z['hi'])}（中點 {_fmt_price((z['lo'] + z['hi']) / 2)}；{st}{ov}）")
     return pts, labels
 
 
@@ -2487,7 +2538,8 @@ def score_fib(
     pts["市場結構"] = 20 if any("CHoCH" in c for c in conf) else 12 if any("小結構" in c for c in conf) else 8 if conf else 0
     pts["斐波那契位置"] = {0.618: 15, 0.786: 12, 0.5: 10, 0.382: 6}.get(plan["entry_r"], 5)
     zones = find_ob_fvg(seg, setup, plan["entry"], FIB_AT_LEVEL_ATR * setup["atr"])
-    pts["OB/FVG 共振"], obf = ob_fvg_score(zones)
+    lv_ = setup.get("levels") or {}
+    pts["OB/FVG 共振"], obf = ob_fvg_score(zones, (lv_[0.5], lv_[0.618]) if 0.5 in lv_ and 0.618 in lv_ else None)
     plan["zones"] = zones
     impulse_vol = float(seg["volume"].iloc[setup["a_bar"]:setup["b_bar"] + 1].mean())
     pull_vol = float(seg["volume"].iloc[setup["b_bar"] + 1:].mean())
@@ -2608,10 +2660,11 @@ def analyze_fib(
     )
     # 已有同向持倉：交給持倉規則管理，不再推新的進場（也不會因此平掉既有部位）
     held = [v for v in state.get("active", {}).values()
-            if v.get("symbol") == symbol and v.get("tf") == tf and v.get("triggered") and v.get("direction") == direction]
+            if v.get("symbol") == symbol and v.get("tf") == tf and v.get("triggered") and not v.get("done")
+            and (ONE_AT_A_TIME or v.get("direction") == direction)]
     if held and plan and "skip" not in plan:
-        out.append(tag + "已有同向持倉，交給持倉與停損規則處理，不重複進場")
-        print(f"[斐波那契] {symbol} {tf} 已有同向持倉，略過新訊號")
+        out.append(tag + "已有持倉，交給持倉與停損規則處理，不重複進場")
+        print(f"[斐波那契] {symbol} {tf} 已有持倉，略過新訊號")
         return out
     if (plan and "skip" not in plan and same_swing and plan["entry_type"] == "市價進場" and prev.get("expire_ms")
             and int(time.time() * 1000) >= prev["expire_ms"]):
@@ -2664,7 +2717,7 @@ def analyze_fib(
     fib_draw = {"levels": setup["levels"], "a_bar": setup["a_bar"], "b_bar": setup["b_bar"]}
     b1, b2, b3 = plan["bars"]
     projection = [
-        (b1, plan["entry"], "Entry" if is_entry else "Watch"),
+        (b1, plan["entry"], "Entry" if is_entry else "Limit" if plan["entry_type"] == "回踩限價" else "Watch"),
         (b1 + b2, plan["take_profit"], "TP1"),
         (b1 + b2 + b3, plan["take_profit2"], "TP2"),
     ]
@@ -2721,9 +2774,10 @@ def analyze_fib(
     if is_limit:
         ep = _fmt_price(plan["entry"])
         stop_def = (
-            f"• <b>限價規則</b>：盤中碰到 {ep} 就算成交（不等確認）；成交前 {tf} 收盤 {cmp_} {_fmt_price(invalid_px)}（{FIB_INVALID_LEVEL:g}）"
-            f"或沒回到 {ep} 就先到 {_fmt_price(plan['take_profit2'])}＝取消（不算止損）；"
-            f"成交後收盤越過 {_fmt_price(invalid_px)} 以收盤出場（TP1 之後不適用）\n"
+            f"• <b>限價規則</b>：盤中碰到 {ep} 程式就當作成交（模擬；實際以交易所回報為準，觸價不一定全部成交）；"
+            f"沒回到 {ep} 就先到 {_fmt_price(plan['take_profit2'])} 或到期＝撤單（不算止損）；"
+            f"成交後 {tf} 收盤 {cmp_} {_fmt_price(invalid_px)}（{FIB_INVALID_LEVEL:g}，含等於）以收盤出場（成交那根不算、TP1 之後不適用），"
+            f"盤中先碰硬止損 {_fmt_price(plan['stop_loss'])} 就先算止損\n"
         )
     elif not is_entry:  # 觀察價：觸價、收盤確認、成交、取消分開寫
         ep = _fmt_price(plan["entry"])
@@ -2805,10 +2859,15 @@ def analyze_fib(
     side_w, brk_w, ext_w = ("上方", "站上", "高") if long_ else ("下方", "跌破", "低")
     if is_limit:
         head_title = f"📌 <b>{html.escape(pair)} · {tf}｜{'做多' if long_ else '做空'}限價掛單</b>\n"
+        w_both = TP1_CLOSE_PCT * r1_ + (1 - TP1_CLOSE_PCT) * r2_
+        w_be = TP1_CLOSE_PCT * r1_ + (1 - TP1_CLOSE_PCT) * be_r_
         summ = (f"{px_line}\n"
-                f"限價 <code>{ep}</code>（{plan['entry_r']:g}）｜止損 <code>{slp}</code>\n"
-                f"TP1 <code>{tp1p}</code>（+{r1_:.1f}R，平 {TP1_CLOSE_PCT:.0%}、剩餘止損移保本）｜TP2 <code>{tp2p}</code>（+{r2_:.1f}R）\n"
-                f"成交前 {tf} 收盤 {cmp_} {_fmt_price(invalid_px)}，或沒回到限價就先到 {tp2p}：取消（不算止損）\n"
+                f"待成交限價 <code>{ep}</code>（{plan['entry_r']:g}）｜止損 <code>{slp}</code>（{html.escape(plan.get('sl_short', ''))}）\n"
+                f"TP1 <code>{tp1p}</code> 平 {TP1_CLOSE_PCT:.0%}、剩餘止損移到進場價｜TP2 <code>{tp2p}</code>\n"
+                f"整筆（未扣費）：兩個目標都到 +{w_both:.2f}R｜到 TP1 後剩餘保本 +{w_be:.2f}R｜止損 -1R\n"
+                f"<b>還沒成交</b>：沒回到限價就先到 {tp2p}，或到期 → 撤單（部分成交只撤剩下的）\n"
+                f"<b>已成交</b>：盤中碰到 {slp} 先止損；{tf} 收盤 {cmp_} {_fmt_price(invalid_px)}（剛好等於也算）→ 以收盤出場"
+                f"（成交那根不算，到 TP1 後改用保本）\n"
                 f"有效至 {expire_dt:%m/%d %H:%M}（UTC+8）｜成交了請直接回覆這則：<code>/fill 均價 數量</code>\n")
     elif not is_entry:
         head_title = f"🔔 <b>{html.escape(pair)} · {tf}｜{'偏多' if long_ else '偏空'}觀察中，{'已到價、尚未確認' if plan.get('reached') else '尚未到價'}</b>\n"
@@ -2836,7 +2895,7 @@ def analyze_fib(
         tp2_p=plan["take_profit2"], projection=projection, swing_id=swing_id,
         stage="entered" if is_entry else "limit",
         reply_to=(prev or {}).get("msg_id") if same_swing else None,
-        score_label="規則評分", score_value=rule_score,
+        score_label="規則評分（僅參考，不影響限價資格；回測中分數高低和勝率無關）" if is_limit else "規則評分", score_value=rule_score,
         track_extra={"invalid_px": invalid_px, "be_px": be, "cancel_px": plan["take_profit2"] if is_limit else None, "fib": {f"{r:g}": px for r, px in lv.items()},
                      "a_ms": int(setup["seg"]["timestamp"].iloc[setup["a_bar"]]),
                      "b_ms": int(setup["seg"]["timestamp"].iloc[setup["b_bar"]])},
@@ -2857,6 +2916,9 @@ def _chart_info(tf: str, plan: dict[str, Any], invalid_px: float | None, is_entr
     sl = _fmt_price(plan["stop_loss"])
     if is_entry:
         return f"Entry {_fmt_price(plan['entry'])} (next open) | Exit: {tf} close {cmp_} {_fmt_price(invalid_px)} | SL {sl}"
+    if plan.get("entry_type") == "回踩限價":
+        return (f"Limit {_fmt_price(plan['entry'])} | Unfilled: cancel if TP2 first / expiry"
+                f" | Filled: exit on {tf} close {cmp_} {_fmt_price(invalid_px)}, SL {sl} first")
     return (f"Watch {_fmt_price(plan['entry'])} ({'touched 0.618, no candidate' if plan.get('reached') else 'not reached'}) | Cancel if unfilled: {tf} close {cmp_} {_fmt_price(invalid_px)}"
             f" | SL after fill {sl}")
 
@@ -2871,9 +2933,15 @@ def _chart_marks(setup: dict[str, Any], plan: dict[str, Any], invalid_px: float 
     if is_entry and any("小結構" in c or "CHoCH" in c for c in plan.get("confirms") or []):
         prev3 = seg.iloc[-4:-1]
         choch = float(prev3["high"].max()) if long_ else float(prev3["low"].min())
-    cancel_px = invalid_px if (not is_entry and invalid_px is not None) else None  # 取消情境指向失效價（不是止損價）
+    limit = plan.get("entry_type") == "回踩限價"
+    if limit:  # 限價：沒成交的撤單條件是「先到 TP2」，失效價是成交後的收盤出場價
+        cancel_px = plan.get("take_profit2")
+    else:
+        cancel_px = invalid_px if (not is_entry and invalid_px is not None) else None  # 取消情境指向失效價（不是止損價）
+    lab = (f"Limit ({plan.get('entry_r', 0):g})" if limit else "Entry" if is_entry else "Watch")
     return {"zones": plan.get("zones", []), "bos": bos, "choch": choch, "confirm_bar": is_entry,
-            "long": long_, "invalid": invalid_px, "entry_label": "Entry" if is_entry else "Watch", "cancel_px": cancel_px}
+            "long": long_, "invalid": invalid_px, "entry_label": lab, "cancel_px": cancel_px, "limit": limit,
+            "tp1": plan.get("take_profit"), "sl": plan.get("stop_loss"), "entry": plan.get("entry")}
 
 
 # ==================== 歷史回測（P0） ====================
@@ -2916,7 +2984,7 @@ def run_backtest(symbol: str, tf: str, bars: int) -> str:
     hdf = add_indicators(fetch_history(exchange, symbol, htf, bars // 4 + 200)) if htf and HTF_FILTER != "off" else None
     tf_ms = TF_MINUTES_MAP[tf] * 60_000
     books: dict[str, list[dict[str, Any]]] = {"A": [], "B": []}
-    open_t: dict[str, dict[str, Any] | None] = {"A": None, "B": None}
+    open_t: dict[str, list[dict[str, Any]]] = {"A": [], "B": []}  # 和實際推播一樣：未成交的掛單不擋新訊號，有成交部位才擋
     seen: dict[str, set[str]] = {"A": set(), "B": set()}
     start = PLOT_BARS + 60
     print(f"[回測] {symbol} {tf}：{len(df)} 根 K 線，從第 {start} 根開始")
@@ -2925,15 +2993,20 @@ def run_backtest(symbol: str, tf: str, bars: int) -> str:
         ts, high, low = int(row["timestamp"]), float(row["high"]), float(row["low"])
         # 1) 先用這根 K 線推進持倉（這根是「訊號之後」的 K 線）
         for m in ("A", "B"):
-            t = open_t[m]
-            if t is not None:
-                _step_trade(t, ts, high, low, float(row["close"]))
+            for t in list(open_t[m]):
+                was = t.get("triggered")
+                if not t.get("done"):
+                    _step_trade(t, ts, high, low, float(row["close"]))
+                if t.get("triggered") and not was:  # 一單成交：同幣同週期其他還沒成交的掛單撤掉（一次只拿一筆）
+                    for o in open_t[m]:
+                        if o is not t and not o.get("triggered") and not o.get("done"):
+                            o.update(done=True, outcome="cancel", r=0.0, closed_ms=ts, status="CANCELLED")
                 if t.get("done"):
                     fee_r = 2 * FEE_PCT / 100 * t["entry"] / abs(t["entry"] - t["stop_loss"])
                     t["filled"] = bool(t.get("triggered"))
                     t["r"] = t.get("r", 0.0) - (fee_r if t["filled"] else 0.0)
                     books[m].append(t)
-                    open_t[m] = None
+                    open_t[m].remove(t)
         # 2) 這根收盤後找新訊號
         window = df.iloc[: i + 1]
         setup = find_fib_setup(window)
@@ -2959,10 +3032,10 @@ def run_backtest(symbol: str, tf: str, bars: int) -> str:
         score = score_fib(setup, plan, setup["seg"], trend, None)[0]
         if mode == "B" and score < MIN_RULE_SCORE:
             continue
-        if open_t[mode] is not None or sid in seen[mode]:
+        if any(x.get("triggered") for x in open_t[mode]) or sid in seen[mode]:
             continue
         seen[mode].add(sid)
-        open_t[mode] = {
+        open_t[mode].append({
             "direction": d, "entry_type": "回踩限價" if mode == "A" else "市價進場",
             "entry": plan["entry"], "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"],
             "take_profit2": plan["take_profit2"], "triggered": mode == "B", "triggered_ms": close_ms if mode == "B" else None,
@@ -2970,7 +3043,7 @@ def run_backtest(symbol: str, tf: str, bars: int) -> str:
             "outcome": "open", "symbol": symbol, "tf": tf, "ver": STRATEGY_VERSION,
             "invalid_px": setup["levels"].get(FIB_INVALID_LEVEL), "be_px": be_price(plan["entry"], d == "long"),
             "cancel_px": plan["take_profit2"] if plan["entry_type"] == "回踩限價" else None,
-        }
+        })
     # 輸出
     lines = [f"📈 <b>回測｜{html.escape(symbol)} {tf}</b>（{len(df) - start} 根 K 線，手續費單邊 {FEE_PCT}%）"]
     for m, name in (("A", "對照：直接掛 0.618/0.786"), ("B", "正式：到點位＋反轉確認")):
